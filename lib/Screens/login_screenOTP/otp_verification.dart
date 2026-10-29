@@ -283,11 +283,13 @@ class _OtpVerifyScreenState extends State<OtpVerifyScreen> {
         return false;
       }
 
+      final tokenData = data['data']['tokens'];
       final userData = data['data']['user'];
 
       // This method already uses SecureStorageHelper to save to Keychain
       await SecureStorageHelper.saveUserDetails(
-        token: userData['accessToken'],
+        accessToken: tokenData['accessToken'],
+        //refreshToken: tokenData['refreshToken'] ?? '',
         userId: userData['userId'],
         userName: userData['userName'],
         role: userData['userType'],
