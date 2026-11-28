@@ -6,7 +6,6 @@ import 'package:syncfusion_flutter_datepicker/datepicker.dart';
 import 'package:intl/intl.dart';
 import '../../../Widgets/custom_buttons.dart';
 import '../repository/irrigation_repository.dart';
-import 'log_home.dart';
 
 
 class MotorCyclicLog extends StatefulWidget {
@@ -142,7 +141,7 @@ class _MotorCyclicLogState extends State<MotorCyclicLog> {
                 CustomMaterialButton(
                   onPressed: ()async{
                     Navigator.pop(context);
-                    getDialog(context);
+                   // getDialog(context);
                     getData();
                     if(mounted){
                       Navigator.pop(context);

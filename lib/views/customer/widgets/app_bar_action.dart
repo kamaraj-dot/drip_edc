@@ -15,11 +15,10 @@ import '../../../modules/open_ai/view/open_ai_screen.dart';
 import '../../../providers/user_provider.dart';
 import '../../../repository/repository.dart';
 import '../../../services/http_service.dart';
+import '../../../utils/auth_logout_helper.dart';
 import '../../../utils/constants.dart';
 import '../../../utils/enums.dart';
 import '../../../utils/helpers/screen_helper.dart';
-import '../../../utils/routes.dart';
-import '../../../utils/secure_storage_helper.dart';
 import '../../../view_models/customer/customer_screen_controller_view_model.dart';
 import '../../common/user_profile/user_profile.dart';
 import '../help_support.dart';
@@ -318,7 +317,7 @@ Widget _buildAccountMenu(
                 CircleAvatar(
                   radius: 30,
                   backgroundColor:
-                      Theme.of(context).primaryColor.withOpacity(0.1),
+                      Theme.of(context).primaryColor.withValues(alpha: 0.1),
                   child: Text(viewedCustomer.name.substring(0, 1).toUpperCase(),
                       style: const TextStyle(fontSize: 25)),
                 ),
@@ -354,14 +353,7 @@ Widget _buildAccountMenu(
                 const SizedBox(height: 8),
                 TextButton(
                   onPressed: () async {
-                    await SecureStorageHelper.clearAll();
-                    const route = kIsWeb ? Routes.login : Routes.loginOtp;
-                    Navigator.pushNamedAndRemoveUntil(
-                      context,
-                      route,
-                      (route) => false,
-                    );
-                    // Navigator.pushNamedAndRemoveUntil(context, Routes.login, (route) => false,);
+                    await AuthLogoutHelper.logout();
                   },
                   child: const SizedBox(
                     width: 100,

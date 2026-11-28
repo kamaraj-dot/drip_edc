@@ -901,6 +901,11 @@ class MqttPayloadProvider with ChangeNotifier {
      notifyListeners();
    }
 
+   void updateTraceLogs(status){
+     traceLog = status;
+     notifyListeners();
+   }
+
 
   void updateNodeLiveMessage(List<String> message) {
     nodeLiveMessage = message;

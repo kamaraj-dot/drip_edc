@@ -9,7 +9,6 @@ import 'package:oro_drip_irrigation/Widgets/custom_buttons.dart';
 import 'package:oro_drip_irrigation/modules/irrigation_report/view/scrollingTable.dart';
 import 'package:syncfusion_flutter_datepicker/datepicker.dart';
 import '../repository/irrigation_repository.dart';
-import 'log_home.dart';
 import 'package:excel/excel.dart';
 
 
@@ -423,7 +422,7 @@ class _StandaloneLogState extends State<StandaloneLog> {
                             CustomMaterialButton(
                               onPressed: (){
                                 Navigator.pop(context);
-                                getDialog(context);
+                                //getDialog(context);
                                 getStandaloneData();
                                 // setState(() {
                                 //   _irrigationOptionWise = [['Date',true],['Program',false],['Line',false],['Valve',false],['Status',false]];

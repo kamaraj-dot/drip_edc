@@ -58,17 +58,14 @@ class LoginViewModel extends ChangeNotifier {
     if (!kIsWeb) {
       final messaging = FirebaseMessaging.instance;
 
-      await messaging.getToken().then(
-            (String? token) async {
-          if (token != null && token.isNotEmpty) {
-            await SecureStorageHelper.saveDeviceToken(token);
-          }
-        },
-      );
+      await messaging.getToken().then((String? token) async {
+        if (token != null && token.isNotEmpty) {
+          await SecureStorageHelper.saveDeviceToken(token);
+        }
+      });
     }
 
-    final deviceToken =
-    await SecureStorageHelper.getDeviceToken();
+    final deviceToken = await SecureStorageHelper.getDeviceToken();
 
 // ----------------------------------------------------------
 // LOADING
@@ -83,11 +80,8 @@ class LoginViewModel extends ChangeNotifier {
 // INPUT
 // --------------------------------------------------------
 
-      final mobileNumber =
-      mobileNoController.text.trim();
-
-      final password =
-      passwordController.text.trim();
+      final mobileNumber = mobileNoController.text.trim();
+      final password = passwordController.text.trim();
 
 // --------------------------------------------------------
 // VALIDATION
@@ -100,56 +94,31 @@ class LoginViewModel extends ChangeNotifier {
         return;
       }
 
-      if (mobileNumber.length < 6 ||
-          password.length < 5) {
+      if (mobileNumber.length < 6 || password.length < 5) {
         isLoading = false;
-        errorMessage =
-        "Invalid Mobile number or Password!";
+        errorMessage = "Invalid Mobile number or Password!";
         notifyListeners();
         return;
       }
 
-      if (!kIsWeb &&
-          (deviceToken == null || deviceToken.isEmpty)) {
+      if (!kIsWeb && (deviceToken == null || deviceToken.isEmpty)) {
         isLoading = false;
-        errorMessage =
-        "Device token not generated";
+        errorMessage = "Device token not generated";
         notifyListeners();
         return;
       }
 
-// --------------------------------------------------------
-// COUNTRY CODE
-// --------------------------------------------------------
-
-      final cleanedCountryCode =
-      countryCode.replaceAll("+", "");
-
-// --------------------------------------------------------
-// LOGIN REQUEST
-// --------------------------------------------------------
+      final cleanedCountryCode = countryCode.replaceAll("+", "");
 
       final Map<String, Object> body = {
         'countryCode': cleanedCountryCode,
         'mobileNumber': mobileNumber,
         'password': password,
         'deviceToken': deviceToken ?? '',
-
-// Web  = false
-// Mobile = true
-//
-// Backend can use this to determine whether the
-// refresh token should be returned in JSON.
         'isMobile': kIsWeb ? false : true,
       };
 
-      debugPrint(
-        '🔐 Login platform: ${kIsWeb ? 'WEB' : 'MOBILE'}',
-      );
-
-// --------------------------------------------------------
-// API LOGIN
-// --------------------------------------------------------
+      debugPrint('🔐 Login platform: ${kIsWeb ? 'WEB' : 'MOBILE'}');
 
       final response = await repository.checkLoginAuth(body);
 
@@ -158,33 +127,18 @@ class LoginViewModel extends ChangeNotifier {
 
       final data = jsonDecode(response.body);
 
-      debugPrint(
-        '🔐 Login response: ${response.body}',
-      );
+      debugPrint('🔐 Login response: ${response.body}');
 
-// --------------------------------------------------------
-// SUCCESS
-// --------------------------------------------------------
 
       if (response.statusCode == 200) {
-        final userData =
-        data['data']['user'];
+        final userData = data['data']['user'];
+        final tokenData = data['data']['tokens'];
 
-        final tokenData =
-        data['data']['tokens'];
+        final accessToken = tokenData['accessToken']?.toString();
 
-// ------------------------------------------------------
-// ACCESS TOKEN
-// ------------------------------------------------------
-
-        final accessToken =
-        tokenData['accessToken']?.toString();
-
-        if (accessToken == null ||
-            accessToken.isEmpty) {
+        if (accessToken == null || accessToken.isEmpty) {
           isLoading = false;
-          errorMessage =
-          "Access token not received.";
+          errorMessage = "Access token not received.";
           notifyListeners();
           return;
         }
@@ -205,42 +159,25 @@ class LoginViewModel extends ChangeNotifier {
         String? refreshToken;
 
         if (!kIsWeb) {
-          refreshToken =
-              tokenData['refreshToken']?.toString();
+          refreshToken = tokenData['refreshToken']?.toString();
 
-          if (refreshToken == null ||
-              refreshToken.isEmpty) {
-            debugPrint(
-              '❌ Mobile login did not return refreshToken',
-            );
+          if (refreshToken == null || refreshToken.isEmpty) {
+            debugPrint('❌ Mobile login did not return refreshToken');
 
             isLoading = false;
-            errorMessage =
-            "Refresh token not received.";
+            errorMessage = "Refresh token not received.";
             notifyListeners();
             return;
           }
 
-          debugPrint(
-            '✅ Mobile refresh token received',
-          );
+          debugPrint('✅ Mobile refresh token received');
         } else {
-          debugPrint(
-            '🌐 Web refresh token is expected in HTTP-only cookie',
-          );
+          debugPrint('🌐 Web refresh token is expected in HTTP-only cookie');
         }
-
-// ------------------------------------------------------
-// SAVE USER SESSION
-// ------------------------------------------------------
 
         await SecureStorageHelper.saveUserDetails(
           accessToken: accessToken,
-
-// Web = null
-// Mobile = actual refresh token
           refreshToken: refreshToken,
-
           userId: userData['userId'],
           userName: userData['userName'],
           password: password,
@@ -248,60 +185,32 @@ class LoginViewModel extends ChangeNotifier {
           countryCode: cleanedCountryCode,
           mobileNumber: mobileNumber,
           email: userData['email'],
-          configPermission:
-          userData['havePermissionToAccess'] ?? false,
+          configPermission: userData['havePermissionToAccess'] ?? false,
         );
 
-        debugPrint(
-          '✅ Login session saved successfully',
-        );
-
-// ------------------------------------------------------
-// LOGIN SUCCESS
-// ------------------------------------------------------
+        debugPrint('✅ Login session saved successfully');
 
         isLoading = false;
         notifyListeners();
 
         onLoginSuccess(
-          data['message']?.toString() ??
-              'Login successful',
+          data['message']?.toString() ?? 'Login successful',
         );
       }
-
-// --------------------------------------------------------
-// LOGIN FAILED
-// --------------------------------------------------------
-
       else {
         isLoading = false;
-
-        errorMessage =
-            data['message']?.toString() ??
-                'Login failed.';
-
+        errorMessage = data['message']?.toString() ?? 'Login failed.';
         notifyListeners();
       }
     } catch (error, stackTrace) {
-      debugPrint(
-        '❌ Login error: $error',
-      );
-
-      debugPrint(
-        '❌ Login stack trace: $stackTrace',
-      );
+      debugPrint('❌ Login error: $error');
+      debugPrint('❌ Login stack trace: $stackTrace');
 
       isLoading = false;
-      errorMessage =
-      'Unable to login. Please try again.';
-
+      errorMessage = 'Unable to login. Please try again.';
       notifyListeners();
     }
   }
-
-// ============================================================
-// DISPOSE
-// ============================================================
 
   @override
   void dispose() {

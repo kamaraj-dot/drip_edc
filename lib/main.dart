@@ -14,6 +14,7 @@ import 'package:oro_drip_irrigation/services/communication_service.dart';
 import 'package:oro_drip_irrigation/services/http_service.dart';
 import 'package:oro_drip_irrigation/services/mqtt_service.dart';
 import 'package:oro_drip_irrigation/utils/network_utils.dart';
+import 'package:oro_drip_irrigation/utils/routes.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:provider/provider.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -43,9 +44,6 @@ import 'modules/constant/state_management/constant_provider.dart';
 
 final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
 FlutterLocalNotificationsPlugin();
-
-final GlobalKey<NavigatorState> navigatorKey =
-GlobalKey<NavigatorState>();
 
 
 // ============================================================
@@ -341,9 +339,32 @@ Future<void> main() async {
               },
             ),
 
+
             Provider<HttpService>(
-              create: (_) => HttpService(),
+              create: (_) {
+                final httpService = HttpService();
+
+                httpService.onSessionExpired = () async {
+                  final navigator = navigatorKey.currentState;
+
+                  if (navigator == null) return;
+
+                  final isOro =
+                      F.appFlavor?.name.contains('oro') ?? false;
+
+                  final loginRoute = kIsWeb ? Routes.login
+                      : isOro ? Routes.loginOtp
+                      : Routes.login;
+
+                  navigator.pushNamedAndRemoveUntil(
+                    loginRoute, (route) => false,
+                  );
+                };
+
+                return httpService;
+              },
             ),
+
 
             Provider<ApiRepository>(
               create: (context) =>
@@ -355,8 +376,7 @@ Future<void> main() async {
           child: const MyApp(),
         ),
       );
-    },
-        (
+    }, (
         Object error,
         StackTrace stack,
         ) {
@@ -370,239 +390,3 @@ Future<void> main() async {
     },
   );
 }
-
-/*
-FutureOr<void> main() async {
-
-  WidgetsFlutterBinding.ensureInitialized();
-
-// Enable protection for the entire app from the start
-
-  if (!kIsWeb) {
-    final screenSecurity = ScreenSecurity();
-    await screenSecurity.enable();
-  }
-
-
-  // ----------------------------------------------------------
-  // Flutter Error Handling
-  // ----------------------------------------------------------
-
-  FlutterError.onError = (
-      FlutterErrorDetails details,
-      ) {
-    // Don't crash, just log.
-    debugPrint(
-      'FlutterError: ${details.exception}',
-    );
-  };
-
-  // ----------------------------------------------------------
-  // Initialize Timezone
-  // ----------------------------------------------------------
-
-  tz.initializeTimeZones();
-  F.appFlavor = Flavor.smartComm;
-  // ----------------------------------------------------------
-  // Enable Secure Screen
-  // ----------------------------------------------------------
-  //
-  // This is safe for Web because enableSecureScreen()
-  // checks isAndroid before accessing flutter_windowmanager.
-
-  await enableSecureScreen();
-
-  // ----------------------------------------------------------
-  // Request Permissions
-  // ----------------------------------------------------------
-  if (isAndroid) {
-    await requestAppPermissions();
-  }
-
-  // ----------------------------------------------------------
-  // Initialize Network Utils
-  // ----------------------------------------------------------
-  await NetworkUtils.initialize();
-
-  // ----------------------------------------------------------
-  // Firebase + Notifications
-  // ----------------------------------------------------------
-  await initializeFirebaseAndNotifications();
-
-  // ----------------------------------------------------------
-  // Run Application
-  // ----------------------------------------------------------
-
-  runZonedGuarded(
-        () {
-      runApp(
-        MultiProvider(
-          providers: [
-
-            // ------------------------------------------------
-            // USER
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => UserProvider(),
-            ),
-
-            // ------------------------------------------------
-            // CUSTOMER
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => CustomerProvider(),
-            ),
-
-            // ------------------------------------------------
-            // CONFIG MAKER
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => ConfigMakerProvider(),
-            ),
-
-            // ------------------------------------------------
-            // IRRIGATION PROGRAM
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) =>
-                  IrrigationProgramMainProvider(),
-            ),
-
-            // ------------------------------------------------
-            // MQTT PAYLOAD
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => MqttPayloadProvider(),
-            ),
-
-            // ------------------------------------------------
-            // OVERALL USE
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => OverAllUse(),
-            ),
-
-            // ------------------------------------------------
-            // PREFERENCE
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => PreferenceProvider(),
-            ),
-
-            // ------------------------------------------------
-            // SYSTEM DEFINITIONS
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) =>
-                  SystemDefinitionProvider(),
-            ),
-
-            // ------------------------------------------------
-            // CONSTANT
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => ConstantProvider(),
-            ),
-
-            // ------------------------------------------------
-            // PUMP CONTROLLER
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) =>
-                  PumpControllerProvider(),
-            ),
-
-            // ------------------------------------------------
-            // BLE
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => BleProvider(),
-            ),
-
-            // ------------------------------------------------
-            // SEARCH
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => SearchProvider(),
-            ),
-
-            // ------------------------------------------------
-            // BUTTON LOADING
-            // ------------------------------------------------
-
-            ChangeNotifierProvider(
-              create: (_) => ButtonLoadingProvider(),
-            ),
-
-            // ------------------------------------------------
-            // COMMUNICATION SERVICE
-            // ------------------------------------------------
-
-            ProxyProvider2<
-                MqttPayloadProvider,
-                CustomerProvider,
-                CommunicationService>(
-              update: (
-                  BuildContext context,
-                  MqttPayloadProvider mqttProvider,
-                  CustomerProvider customer,
-                  CommunicationService? previous,
-                  ) {
-                return CommunicationService(
-                  mqttService: MqttService(),
-                  blueService: BluetoothClassicService(),
-                  bleService: BluetoothBleService(),
-                  customerProvider: customer,
-                );
-              },
-            ),
-
-            // ------------------------------------------------
-            // HTTP SERVICE
-            // ------------------------------------------------
-
-            Provider<HttpService>(
-              create: (_) => HttpService(),
-            ),
-
-            // ------------------------------------------------
-            // API REPOSITORY
-            // ------------------------------------------------
-
-            Provider<ApiRepository>(
-              create: (context) => RepositoryImpl(
-                    context.read<HttpService>(),
-                  ),
-            ),
-          ],
-
-          child: const MyApp(),
-        ),
-      );
-    },
-        (
-        Object error,
-        StackTrace stack,
-        ) {
-      debugPrint(
-        'Uncaught error: $error',
-      );
-
-      debugPrint(
-        'StackTrace: $stack',
-      );
-    },
-  );
-}*/

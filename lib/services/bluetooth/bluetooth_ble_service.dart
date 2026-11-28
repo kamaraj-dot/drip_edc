@@ -1,46 +1,85 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:oro_drip_irrigation/services/mqtt_service.dart';
 import 'package:permission_handler/permission_handler.dart';
-
+import '../../Constants/constants.dart';
 import '../../StateManagement/mqtt_payload_provider.dart';
 import '../../utils/enums.dart';
+import 'helper/bluetooth_helper.dart';
 import 'model/ble_bluetooth_device_model.dart';
-
-
 
 class BluetoothBleService {
   static BluetoothBleService? _instance;
   BluetoothBleService._internal();
-  VoidCallback? onDeviceFound;
 
   factory BluetoothBleService() {
     _instance ??= BluetoothBleService._internal();
     return _instance!;
   }
 
-  /// ---------------- VARIABLES ----------------
+  // ============================================================
+  // CALLBACKS
+  // ============================================================
+
+  VoidCallback? onDeviceFound;
+  Function(String message)? onPairingRequired;
+  Function(String message)? onConnectionError;
+  Function()? onNoDeviceFound;
+  Function(String message)? onBluetoothDisabled;
+  Function(String message, bool success)? onWifiUpdateResult;
+
+  // ============================================================
+  // UUIDS
+  // ============================================================
+
+  // WLC custom BLE module
   static const String serviceUuid = "12345678-1234-5678-1234-56789abcdef0";
   static const String writeUuid = "12345678-1234-5678-1234-56789abcdef1";
   static const String notifyUuid1 = "12345678-1234-5678-1234-56789abcdef2";
   static const String notifyUuid2 = "12345678-1234-5678-1234-56789abcdef4";
   static const String notifyUuid3 = "12345678-1234-5678-1234-56789abcdef6";
 
-  static const List<String> notifyUuids = [
-    notifyUuid1,
-    notifyUuid2,
-    notifyUuid3,
+  // WLC / Nordic UART Service
+  static const String serviceUuidForWlc = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+  static const String writeUuidForWlc = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+  static const String notifyUuidForWlc = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
+
+  // WINC3400 Transparent UART Service
+  static const String transparentUartServiceUuid = "49535343-FE7D-4AE5-8FA9-9FAFD205E455";
+  static const String transparentUartRxUuid = "49535343-8841-43F4-A8D4-ECBE34729BB3";
+  static const String transparentUartTxUuid = "49535343-1E4D-4BD9-BA61-23C647249616";
+
+  static const List<String> supportedServiceUuids = [
+    serviceUuid,
+    serviceUuidForWlc,
+    transparentUartServiceUuid,
   ];
 
   static const List<String> writeUuids = [
     writeUuid,
     "12345678-1234-5678-1234-56789abcdef3",
     "12345678-1234-5678-1234-56789abcdef5",
+    writeUuidForWlc,
+    transparentUartRxUuid,
   ];
+
+  static const List<String> notifyUuids = [
+    notifyUuid1,
+    notifyUuid2,
+    notifyUuid3,
+    notifyUuidForWlc,
+    transparentUartTxUuid,
+  ];
+
+  // ============================================================
+  // STATE
+  // ============================================================
 
   StreamSubscription<List<ScanResult>>? _scanSubscription;
   StreamSubscription<BluetoothAdapterState>? _adapterSubscription;
@@ -55,6 +94,8 @@ class BluetoothBleService {
   bool _isConnecting = false;
   bool _isReconnecting = false;
   bool _isAlreadyConnected = false;
+  bool _manualDisconnect = false;
+  bool _scanStopped = false;
 
   BleBluetoothDeviceModel? _connectedDevice;
   BluetoothCharacteristic? _writeChar;
@@ -63,546 +104,735 @@ class BluetoothBleService {
   Timer? _reconnectTimer;
   Timer? _keepAliveTimer;
   int _reconnectAttempts = 0;
-  static const int MAX_RECONNECT_ATTEMPTS = 3;
-  static const int KEEP_ALIVE_INTERVAL = 15;
+  static const int maxReconnectAttempts = 3;
+  static const int keepAliveInterval = 15;
 
   DateTime? _lastActivity;
   String? _currentDeviceId;
 
-  // Buffer for parsing incoming data
   String _buffer = '';
+  Timer? _bufferStaleTimer;
+  static const int bufferStaleTimeoutMS = 5000;
+  bool _isReceivingMessage = false;
 
-  /// ---------------- INIT ----------------
+  static const int writeChunkSize = 20;
+  static const int writeChunkDelayMs = 30;
+  Future<void> _writeQueue = Future.value();
+
+  int? _cachedSdkInt;
+
+  // ============================================================
+  // INITIALIZATION
+  // ============================================================
+
   Future<void> initializeBleService({MqttPayloadProvider? state}) async {
     providerState = state;
 
+    // Avoid duplicate adapter listeners if initialization is repeated.
+    await _adapterSubscription?.cancel();
     _adapterSubscription = FlutterBluePlus.adapterState.listen((adapterState) {
-      //debugPrint("🔵 BLE Bluetooth State: $adapterState");
-      if (adapterState != BluetoothAdapterState.on) {
-        //debugPrint("⚠️ BLE Bluetooth is not on! State: $adapterState");
+      debugPrint("🔵 BLE Bluetooth State: $adapterState");
+      if (adapterState == BluetoothAdapterState.off) {
         if (_connectedDevice != null) {
           _resetConnection();
           providerState?.updateBleConnectedDeviceStatus(null);
-          _stopKeepAlive();
         }
+        onBluetoothDisabled?.call(
+            "Bluetooth was turned off. Please turn it back on to continue.");
       }
     });
-
-    //debugPrint("✅ BLE Service Initialized with provider");
+    debugPrint("✅ BLE Service Initialized with provider");
   }
 
-  /// ---------------- PERMISSIONS ----------------
+  // ============================================================
+  // PERMISSIONS
+  //
+  // Android 12+ (SDK 31+): BLUETOOTH_SCAN + BLUETOOTH_CONNECT only.
+  //   Location is NOT needed because the manifest declares
+  //   BLUETOOTH_SCAN with neverForLocation.
+  // Android 6-11 (SDK 23-30): Location permission AND the phone's
+  //   Location toggle are required for BLE scanning.
+  // Android 4.3-5.1: no runtime permission.
+  // ============================================================
+
+  Future<int> _androidSdkInt() async {
+    if (_cachedSdkInt != null) return _cachedSdkInt!;
+    final info = await DeviceInfoPlugin().androidInfo;
+    _cachedSdkInt = info.version.sdkInt;
+    return _cachedSdkInt!;
+  }
+
   Future<bool> requestPermissions() async {
     if (!Platform.isAndroid) return true;
-
     try {
-      final androidInfo = await DeviceInfoPlugin().androidInfo;
-      final sdkInt = androidInfo.version.sdkInt;
+      final sdkInt = await _androidSdkInt();
+      debugPrint("📱 Android SDK Version: $sdkInt");
 
-      //debugPrint("📱 Android SDK Version: $sdkInt");
-
-      final List<Permission> permissions = [];
-
-      if (sdkInt >= 31) { // Android 12+
-        permissions.addAll([
-          Permission.bluetoothScan,
-          Permission.bluetoothConnect,
-          Permission.locationWhenInUse,
-        ]);
-      } else if (sdkInt >= 23) { // Android 6-11
-        permissions.addAll([
-          Permission.bluetooth,
-          Permission.location,
-        ]);
-      } else { // Older Android versions
-        permissions.add(Permission.bluetooth);
+      final List<Permission> permissions;
+      if (sdkInt >= 31) {
+        permissions = [Permission.bluetoothScan, Permission.bluetoothConnect];
+      } else if (sdkInt >= 23) {
+        permissions = [Permission.locationWhenInUse];
+      } else {
+        return true;
       }
 
-      //debugPrint("🔐 Requesting BLE permissions: ${permissions.map((p) => p.toString()).toList()}");
+      final statuses = await permissions.request();
 
-      final Map<Permission, PermissionStatus> statuses = await permissions.request();
-
-      bool allGranted = true;
-      for (var permission in permissions) {
-        final status = statuses[permission];
-        //debugPrint("BLE Permission $permission: $status");
-
-        if (status == null || !status.isGranted) {
-          allGranted = false;
-
-          if (status == PermissionStatus.permanentlyDenied) {
-            //debugPrint("⚠️ BLE Permission $permission is permanently denied");
-            await openAppSettings();
-            return false;
-          }
-        } else {
-          //debugPrint("✅ BLE Permission granted: $permission");
+      for (final entry in statuses.entries) {
+        if (!entry.value.isGranted) {
+          debugPrint("❌ BLE permission not granted: ${entry.key} => ${entry.value}");
+          onConnectionError?.call(entry.value.isPermanentlyDenied
+              ? "Bluetooth permission is permanently denied. Please enable it in app settings."
+              : "Bluetooth permission is required to scan. Please grant it and try again.");
+          return false;
         }
       }
 
-      if (!allGranted) {
-        //debugPrint("❌ Not all BLE permissions granted");
-        return false;
-      }
-
-      //debugPrint("✅ All BLE permissions granted successfully");
+      debugPrint("✅ All BLE permissions granted");
       return true;
-
     } catch (e) {
-      //debugPrint("❌ Error requesting BLE permissions: $e");
+      debugPrint("❌ Error requesting BLE permissions: $e");
+      onConnectionError?.call("Could not request Bluetooth permissions: $e");
       return false;
     }
   }
 
-  /// ---------------- CHECK BLUETOOTH ----------------
+  /// Opens the app's permission settings page. Call this from a UI
+  /// button (e.g. "Open settings") instead of forcing it automatically.
+  Future<void> openPermissionSettings() async {
+    await openAppSettings();
+  }
+
+  /// Android 11 and below return no scan results when the phone's
+  /// Location toggle is OFF. Android 12+ does not need it.
+  Future<bool> _ensureLocationServiceIfNeeded() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final sdkInt = await _androidSdkInt();
+      if (sdkInt > 30) return true;
+      if (await Geolocator.isLocationServiceEnabled()) return true;
+      onConnectionError?.call("Please turn on Location to scan for nearby devices.");
+      return false;
+    } catch (e) {
+      debugPrint("⚠️ Error checking location services: $e");
+      return true; // do not block scanning on a failed check
+    }
+  }
+
   Future<bool> checkBluetooth() async {
     if (!await FlutterBluePlus.isSupported) {
-      //debugPrint("❌ BLE not supported on this device");
+      debugPrint("❌ BLE not supported on this device");
+      onConnectionError?.call("This device does not support Bluetooth Low Energy.");
       return false;
     }
 
-    final state = await FlutterBluePlus.adapterState.first;
-    //debugPrint("📱 BLE Adapter State: $state");
-
-    if (state != BluetoothAdapterState.on) {
-      //debugPrint("❌ BLE Bluetooth is not ON. Please enable Bluetooth");
-      return false;
+    BluetoothAdapterState state;
+    try {
+      state = await FlutterBluePlus.adapterState
+          .where((s) => s != BluetoothAdapterState.unknown)
+          .first
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      state = FlutterBluePlus.adapterStateNow;
     }
+    debugPrint("📱 BLE Adapter State: $state");
 
-    return true;
+    if (state == BluetoothAdapterState.on) return true;
+
+    // On Android we can ask the user to turn Bluetooth on.
+    if (Platform.isAndroid) {
+      try {
+        await FlutterBluePlus.turnOn();
+        final after = await FlutterBluePlus.adapterState
+            .where((s) => s == BluetoothAdapterState.on)
+            .first
+            .timeout(const Duration(seconds: 8));
+        return after == BluetoothAdapterState.on;
+      } catch (e) {
+        debugPrint("⚠️ Bluetooth was not turned on: $e");
+      }
+    }
+    return false;
   }
 
-  /// ---------------- START SCAN ----------------
+  Future<void> prepareDeviceForConnection(BleBluetoothDeviceModel d) async {
+    debugPrint("🔧 Preparing device for connection: ${d.deviceId}");
+    if (Platform.isAndroid) {
+      try {
+        await BluetoothHelper.clearGattCache(d.deviceId);
+        await Future.delayed(const Duration(milliseconds: 500));
+        await BluetoothHelper.refreshDeviceCache(d.deviceId);
+        await Future.delayed(const Duration(milliseconds: 500));
+      } catch (e) {
+        debugPrint("⚠️ Error preparing device: $e");
+      }
+    }
+  }
+
+  // ============================================================
+  // SCAN
+  // ============================================================
+
+  bool _matchesFilter(String name, String? deviceId) {
+    if (deviceId == null || deviceId.isEmpty) return name.isNotEmpty;
+    if (name.isEmpty) return false;
+    final n = name.toLowerCase();
+    final id = deviceId.toLowerCase();
+    return n == id || n == 'nia_$id' || n.contains(id);
+  }
+
+  // Every remote id seen during the current scan (matching or not).
+  final Set<String> _seenAll = {};
+
+  void _onScanResults(List<ScanResult> results, String? deviceId) {
+    for (final r in results) {
+      final device = r.device;
+      final name = device.platformName.isNotEmpty
+          ? device.platformName
+          : r.advertisementData.advName;
+
+      // Diagnostic: log every device the phone sees, once per scan.
+      if (_seenAll.add(device.remoteId.str)) {
+        debugPrint("👀 BLE seen: name='$name' id=${device.remoteId} "
+            "rssi=${r.rssi} connectable=${r.advertisementData.connectable} "
+            "services=${r.advertisementData.serviceUuids}");
+      }
+
+      if (!_matchesFilter(name, deviceId)) continue;
+      if (_devices.any((d) => d.deviceId == device.remoteId.str)) continue;
+
+      debugPrint("➕ BLE device found: $name (${device.remoteId}) RSSI ${r.rssi}");
+
+      _devices.add(BleBluetoothDeviceModel(
+        device: device,
+        connectionState: BlueConnectionState.disconnected,
+        rssi: r.rssi,
+        name: name,
+      ));
+
+      try {
+        providerState?.updateBlePairedDevices(
+            List<BleBluetoothDeviceModel>.from(_devices));
+      } catch (e) {
+        debugPrint("⚠️ Error updating BLE provider: $e");
+      }
+
+      onDeviceFound?.call();
+
+      // We were looking for one specific device: stop early.
+      if (deviceId != null && deviceId.isNotEmpty) {
+        FlutterBluePlus.stopScan();
+      }
+    }
+  }
+
   Future<void> startScan({String? deviceId}) async {
-    //debugPrint("🔍 Starting BLE scan process...");
-    //debugPrint("deviceNameFilter:$deviceId");
-
+    debugPrint("🔍 Starting BLE scan, filter: $deviceId");
     if (_isScanning) {
-      //debugPrint("⚠️ BLE Scan already in progress");
+      debugPrint("⚠️ BLE scan already in progress");
       return;
     }
 
-    //debugPrint("📱 Requesting BLE permissions...");
-    if (!await requestPermissions()) {
-      //debugPrint("❌ BLE Permissions not granted");
-      return;
-    }
+    if (!await requestPermissions()) return;
 
-    //debugPrint("📱 Checking BLE Bluetooth...");
     if (!await checkBluetooth()) {
-      //debugPrint("❌ BLE Bluetooth not available");
+      onBluetoothDisabled?.call(
+          "Bluetooth is turned off. Please enable Bluetooth to scan for devices.");
       return;
     }
 
-    //debugPrint("🧹 Clearing previous BLE devices...");
+    if (!await _ensureLocationServiceIfNeeded()) return;
+
     _devices.clear();
+    _seenAll.clear();
     try {
       providerState?.updateBlePairedDevices([]);
     } catch (e) {
-      //debugPrint("⚠️ Error updating BLE provider: $e");
+      debugPrint("⚠️ Error clearing BLE provider devices: $e");
     }
 
-    //debugPrint("🛑 Stopping any existing BLE scan...");
-    await stopScan();
+    await _scanSubscription?.cancel();
+    _scanSubscription = null;
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
 
     _isScanning = true;
-    //debugPrint("🔍 BLE Scan Started - Looking for devices with service: $serviceUuid");
+    _scanStopped = false;
 
     try {
-      await FlutterBluePlus.startScan(
-        withServices: [Guid(serviceUuid)],
-        timeout: const Duration(seconds: 15),
+      // Subscribe BEFORE starting the scan so no results are missed.
+      _scanSubscription = FlutterBluePlus.onScanResults.listen(
+            (results) => _onScanResults(results, deviceId),
+        onError: (Object e) {
+          debugPrint("❌ BLE scan stream error: $e");
+          onConnectionError?.call("Bluetooth scan failed: $e");
+        },
       );
-      //debugPrint("✅ BLE Scan started successfully");
+      FlutterBluePlus.cancelWhenScanComplete(_scanSubscription!);
 
-      _scanSubscription = FlutterBluePlus.scanResults.listen((List<ScanResult> results) {
-        //debugPrint("📡 Received ${results.length} BLE scan results");
-
-        for (final r in results) {
-          final device = r.device;
-          final name = device.platformName;
-
-          //debugPrint("============ BLE DEVICE FOUND ============");
-          //debugPrint("Name: $name");
-          //debugPrint("ID: ${device.remoteId}");
-          //debugPrint("RSSI: ${r.rssi}");
-          //debugPrint("======================================");
-
-          bool shouldAddDevice = false;
-
-          if (deviceId != null && deviceId.isNotEmpty) {
-            if (name.startsWith("NIA_")) {
-              final deviceIdFromName = name.substring(4);
-              if (deviceIdFromName == deviceId) {
-                shouldAddDevice = true;
-                //debugPrint("✅ BLE Device matches filter: $deviceIdFromName == $deviceId");
-              } else {
-                //debugPrint("❌ BLE Device filtered out: $deviceIdFromName != $deviceId");
-              }
-            } else {
-              if (name == deviceId) {
-                shouldAddDevice = true;
-                //debugPrint("✅ BLE Device matches direct filter: $name == $deviceId");
-              } else {
-                //debugPrint("❌ BLE Device filtered out: $name != $deviceId");
-              }
-            }
-          } else {
-            shouldAddDevice = name.isNotEmpty;
-            //debugPrint("ℹ️ No filter applied, adding BLE device if name exists");
-          }
-
-          final exists = _devices.any((d) => d.deviceId == device.remoteId.str);
-
-          if (!exists && shouldAddDevice) {
-            //debugPrint("➕ Adding new BLE device: $name");
-
-            final newDevice = BleBluetoothDeviceModel(
-              device: device,
-              connectionState: BlueConnectionState.disconnected,
-              rssi: r.rssi,
-              name: name,
-            );
-
-            _devices.add(newDevice);
-
-            final updatedDevices = List<BleBluetoothDeviceModel>.from(_devices);
-            try {
-              providerState?.updateBlePairedDevices(updatedDevices);
-            } catch (e) {
-              //debugPrint("⚠️ Error updating BLE provider: $e");
-            }
-            onDeviceFound?.call();
-
-            //debugPrint("✅ BLE Device added successfully. Total devices: ${_devices.length}");
-          }
-        }
-      });
-
-      // Monitor scan completion
-      FlutterBluePlus.isScanning.listen((isScanning) {
-        if (!isScanning && _isScanning) {
-          //debugPrint("🛑 BLE Scan automatically stopped");
-          _isScanning = false;
-          _scanSubscription?.cancel();
-          _scanSubscription = null;
-        }
-      });
-
+      // No withServices filter: many WINC / NIA modules do not advertise
+      // their service UUID. We filter by device name in _onScanResults.
+      await FlutterBluePlus.startScan(timeout: const Duration(seconds: 20));
+      await FlutterBluePlus.isScanning.where((s) => s == false).first;
     } catch (e) {
-      //debugPrint("❌ Error starting BLE scan: $e");
+      debugPrint("❌ Error during BLE scan: $e");
+      onConnectionError?.call("Bluetooth scan failed: $e");
+    } finally {
+      try {
+        await _scanSubscription?.cancel();
+      } catch (_) {}
+      _scanSubscription = null;
       _isScanning = false;
-      rethrow;
+
+      debugPrint("📊 BLE scan finished: ${_seenAll.length} devices seen, "
+          "${_devices.length} matched filter '$deviceId'");
+
+      // A scan stopped on purpose must not report "no device found".
+      if (_devices.isEmpty && !_scanStopped) {
+        debugPrint("⚠️ BLE scan finished — no matching devices found");
+        onNoDeviceFound?.call();
+      }
     }
   }
 
-  /// ---------------- STOP SCAN ----------------
   Future<void> stopScan() async {
-    if (!_isScanning) {
-      //debugPrint("ℹ️ No active BLE scan to stop");
-      return;
-    }
-
+    _scanStopped = true;
     _isScanning = false;
-    //debugPrint("🛑 Stopping BLE Scan...");
-
     try {
       await _scanSubscription?.cancel();
       _scanSubscription = null;
       await FlutterBluePlus.stopScan();
-      //debugPrint("✅ BLE Scan stopped successfully");
     } catch (e) {
-      //debugPrint("❌ Error stopping BLE scan: $e");
+      debugPrint("❌ Error stopping BLE scan: $e");
     }
   }
 
-  /// ---------------- KEEP ALIVE MECHANISM ----------------
-  void _startKeepAlive() {
-    _stopKeepAlive();
-    _keepAliveTimer = Timer.periodic(
-        const Duration(seconds: KEEP_ALIVE_INTERVAL),
-            (timer) async {
-          if (_connectedDevice != null && _writeChar != null &&
-              _connectedDevice!.connectionState == BlueConnectionState.connected) {
-            if (_lastActivity != null &&
-                DateTime.now().difference(_lastActivity!) > const Duration(seconds: 20)) {
-              //debugPrint("💓 Sending BLE keep-alive ping...");
-              await write("2,status", silent: true);
-            }
-          } else {
-            timer.cancel();
-          }
-        }
-    );
-  }
+  // ============================================================
+  // CONNECT
+  // ============================================================
 
-  void _stopKeepAlive() {
-    _keepAliveTimer?.cancel();
-    _keepAliveTimer = null;
-  }
-
-  /// ---------------- CONNECT TO DEVICE ----------------
-  Future<bool> connectToDevice(BleBluetoothDeviceModel d) async {
-    // CRITICAL: Check if device is already connected
-    if (_isAlreadyConnected || _connectedDevice != null) {
-      //debugPrint("✅ Device already connected! Using existing connection.");
-      d.connectionState = BlueConnectionState.connected;
-      _connectedDevice = d;
-      _startKeepAlive();
-      return true;
-    }
-
-    if (_isConnecting || _isReconnecting) {
-      //debugPrint("⚠️ BLE Connection already in progress");
+  Future<bool> connectToDevice(
+      BleBluetoothDeviceModel d, {
+        bool isRetry = false,
+      }) async {
+    if (_isConnecting) {
+      debugPrint("⚠️ BLE connection already in progress");
       return false;
     }
 
-    //debugPrint("🔌 Attempting to connect to BLE device: ${d.deviceName} (ID: ${d.deviceId})");
-    _currentDeviceId = d.deviceId;
-
+    debugPrint("🔌 Connecting to BLE device: ${d.deviceName} (ID: ${d.deviceId})");
     _isConnecting = true;
-    _reconnectAttempts = 0;
+    _currentDeviceId = d.deviceId;
+    if (!isRetry) {
+      _reconnectAttempts = 0;
+      _manualDisconnect = false;
+    }
 
     try {
-      // Step 1: Request permissions
       if (!await requestPermissions()) {
-        //debugPrint("❌ BLE Permissions not granted");
         _isConnecting = false;
         return false;
       }
 
-      // Step 2: Stop scanning BEFORE connecting
       await stopScan();
       await Future.delayed(const Duration(milliseconds: 500));
-
-      // Step 3: Clear any existing connection state
       await _clearConnectionState();
 
-      // Step 4: Update UI state to CONNECTING
+      try {
+        await d.device.disconnect();
+        await Future.delayed(const Duration(milliseconds: 500));
+      } catch (e) {
+        debugPrint("Force disconnect error (expected): $e");
+      }
+
       d.connectionState = BlueConnectionState.connecting;
       try {
         providerState?.updateBleDeviceStatus(
             d.deviceId, BlueConnectionState.connecting.index);
         providerState?.updateBleConnectedDeviceStatus(null);
       } catch (e) {
-        //debugPrint("⚠️ Error updating BLE status: $e");
+        debugPrint("⚠️ Error updating BLE status: $e");
       }
-
-      // Step 5: Check if we're already receiving data from this device
-      // If we're getting JSON data, the device is already connected through some means
-      if (_lastActivity != null &&
-          DateTime.now().difference(_lastActivity!) < const Duration(seconds: 10)) {
-        //debugPrint("✅ Device appears to be already connected (receiving data)");
-        _isAlreadyConnected = true;
-        d.connectionState = BlueConnectionState.connected;
-        _connectedDevice = d;
-        _startKeepAlive();
-        await _updateDeviceStatus(d.deviceId, BlueConnectionState.connected, d);
-        _isConnecting = false;
-        return true;
-      }
-
-      // Step 6: Try to connect without explicit bonding first
-      //debugPrint("🔗 Connecting to BLE ${d.deviceId}...");
-      //debugPrint("ℹ️ If a pairing dialog appears, please accept it");
 
       await d.device.connect(
         timeout: const Duration(seconds: 30),
         autoConnect: false,
         license: License.free,
       );
+      await Future.delayed(const Duration(milliseconds: 500));
 
-      //debugPrint("✅ BLE Connected successfully");
+      // The user left Bluetooth mode while we were connecting.
+      if (_manualDisconnect) {
+        debugPrint("🛑 BLE connect cancelled — disconnecting.");
+        try {
+          await d.device.disconnect();
+        } catch (_) {}
+        d.connectionState = BlueConnectionState.disconnected;
+        try {
+          providerState?.updateBleDeviceStatus(
+              d.deviceId, BlueConnectionState.disconnected.index);
+          providerState?.updateBleConnectedDeviceStatus(null);
+        } catch (_) {}
+        _isConnecting = false;
+        return false;
+      }
+
+      if (!d.device.isConnected) {
+        throw Exception("Device not connected after connect call");
+      }
+
+      debugPrint("✅ BLE connected");
       _lastActivity = DateTime.now();
       _isAlreadyConnected = true;
 
-      // Step 7: Wait for connection to stabilize
-      await Future.delayed(const Duration(seconds: 2));
+      await _setupConnectionMonitoring(d);
+      await Future.delayed(const Duration(seconds: 1));
 
-      // Step 8: Request MTU
-      final mtuSizes = [247, 185, 128, 64];
-
-      for (var mtu in mtuSizes) {
-        try {
-          // Check if still connected
-          final isConnected = await d.device.isConnected;
-          if (!isConnected) {
-            //debugPrint("❌ Device disconnected before MTU request");
-            break;
-          }
-
-          await d.device.requestMtu(mtu);
-          //debugPrint("✅ BLE MTU set to $mtu");
-          break;
-        } catch (e) {
-          //debugPrint("⚠️ BLE MTU $mtu request failed: $e");
-          if (e.toString().contains('not connected')) {
-            //debugPrint("❌ Device disconnected during MTU negotiation");
-            break;
-          }
-        }
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-
-      // Step 9: Discover services
       _connectedDevice = d;
       _writeReady = false;
 
-      //debugPrint("🔍 Discovering BLE services...");
-      bool servicesFound = await _discoverServicesWithRetry(d, maxRetries: 3);
-
+      final servicesFound = await _discoverServicesWithRetry(d, maxRetries: 3);
       if (!servicesFound) {
-        //debugPrint("⚠️ BLE Custom service not found after retries");
         _showConfigurationInstructions();
-
         d.connectionState = BlueConnectionState.disconnected;
         providerState?.updateBleDeviceStatus(
             d.deviceId, BlueConnectionState.disconnected.index);
         providerState?.updateBleConnectedDeviceStatus(null);
+        _resetConnection();
+        try {
+          await d.device.disconnect();
+        } catch (_) {}
         _isConnecting = false;
         _isAlreadyConnected = false;
+        if (!isRetry && !_manualDisconnect) {
+          onConnectionError?.call(
+              "Device services not found. Please ensure it's in configuration mode and try again.");
+        }
         return false;
       }
 
-      // Step 10: Set up connection monitoring
-      await _setupConnectionMonitoring(d);
+      try {
+        await d.device.requestConnectionPriority(
+            connectionPriorityRequest: ConnectionPriority.high);
+      } catch (e) {
+        debugPrint("⚠️ Could not request connection priority: $e");
+      }
 
-      // Step 11: Update final status to CONNECTED
       d.connectionState = BlueConnectionState.connected;
       try {
-        providerState?.updateBleDeviceStatus(d.deviceId,
-            BlueConnectionState.connected.index);
+        providerState?.updateBleDeviceStatus(
+            d.deviceId, BlueConnectionState.connected.index);
         providerState?.updateBleConnectedDeviceStatus(d);
       } catch (e) {
-        //debugPrint("⚠️ Error updating BLE final status: $e");
+        debugPrint("⚠️ Error updating BLE final status: $e");
       }
 
-      _startKeepAlive();
-
-      //debugPrint("✅ BLE Connection complete - Write: ${_writeChar != null}, Notify: ${_notifyChar != null}");
+      debugPrint(
+          "✅ BLE connection complete - Write: ${_writeChar != null}, Notify: ${_notifyChar != null}");
       _isConnecting = false;
       return true;
-
     } catch (e) {
-      //debugPrint("❌ BLE Connection Failed: $e");
-
-      // Check for authentication failure
-      if (e.toString().contains('AUTHENTICATION_FAILURE') || e.toString().contains('133')) {
-        //debugPrint("⚠️ Authentication required for this device");
-        //debugPrint("💡 Please ensure you:");
-        //debugPrint("   1. The device is not already connected to another phone");
-        //debugPrint("   2. Accept the pairing request when it appears");
-        //debugPrint("   3. Enter the correct pairing code (usually 0000 or 1234)");
-        //debugPrint("   4. If still failing, unpair the device in Bluetooth settings and try again");
-      }
+      debugPrint("❌ BLE connection failed: $e");
+      final errorMessage = e.toString();
 
       d.connectionState = BlueConnectionState.disconnected;
       try {
         providerState?.updateBleDeviceStatus(
-            d.deviceId,
-            BlueConnectionState.disconnected.index);
+            d.deviceId, BlueConnectionState.disconnected.index);
         providerState?.updateBleConnectedDeviceStatus(null);
-      } catch (e) {
-        //debugPrint("⚠️ Error updating BLE status: $e");
-      }
+      } catch (_) {}
 
       _resetConnection();
+      try {
+        await d.device.disconnect();
+      } catch (_) {}
       _isConnecting = false;
       _isAlreadyConnected = false;
+
+      if (!isRetry && !_manualDisconnect) {
+        if (errorMessage.contains('AUTHENTICATION_FAILURE') ||
+            errorMessage.contains('status=5')) {
+          final message = "Bluetooth connection issue\n\n"
+              "The device connects but fails during automatic pairing.\n\n"
+              "1. Go to Settings > Connected devices > Bluetooth and "
+              "'Forget' ${d.deviceName}.\n"
+              "2. Turn Bluetooth OFF, wait 5 seconds, then turn it ON.\n"
+              "3. Power-cycle the device (unplug, wait 30 seconds, plug in).\n"
+              "4. Try connecting again.\n\n"
+              "If the issue persists, the device may need a factory reset.";
+          if (onPairingRequired != null) {
+            onPairingRequired!(message);
+          } else {
+            onConnectionError?.call(message);
+          }
+        } else {
+          onConnectionError?.call(errorMessage);
+        }
+      }
       return false;
     }
   }
 
-  /// ---------------- SETUP CONNECTION MONITORING ----------------
   Future<void> _setupConnectionMonitoring(BleBluetoothDeviceModel d) async {
+    await _connectionSubscription?.cancel();
     _connectionSubscription = d.device.connectionState.listen((state) {
-      //debugPrint("📱 BLE Connection State: $state at ${DateTime.now()}");
+      debugPrint("📱 BLE connection state: $state");
 
       if (state == BluetoothConnectionState.disconnected) {
-        //debugPrint("🔌 BLE Device disconnected");
         _lastActivity = null;
-        _stopKeepAlive();
         _isAlreadyConnected = false;
-
-        // Update to disconnected state
         d.connectionState = BlueConnectionState.disconnected;
         _resetConnection();
-
         try {
           providerState?.updateBleDeviceStatus(
-              d.deviceId,
-              BlueConnectionState.disconnected.index);
+              d.deviceId, BlueConnectionState.disconnected.index);
           providerState?.updateBleConnectedDeviceStatus(null);
         } catch (e) {
-          //debugPrint("⚠️ Error updating BLE status: $e");
+          debugPrint("⚠️ Error updating BLE status: $e");
         }
-
-        if (_currentDeviceId != null && !_isConnecting && !_isReconnecting) {
+        if (_currentDeviceId != null &&
+            !_isConnecting &&
+            !_isReconnecting &&
+            !_manualDisconnect) {
           _attemptReconnect(d);
         }
       } else if (state == BluetoothConnectionState.connected) {
-        //debugPrint("✅ BLE Device connected and stable");
         d.connectionState = BlueConnectionState.connected;
         _isAlreadyConnected = true;
-        _startKeepAlive();
-      } else if (state == BluetoothConnectionState.connecting) {
-        d.connectionState = BlueConnectionState.connecting;
+      }
+    });
+
+    // Cancel automatically when the device disconnects.
+    d.device.cancelWhenDisconnected(_connectionSubscription!, delayed: true);
+  }
+
+  // ============================================================
+  // AUTO RECONNECT
+  // ============================================================
+
+  void _attemptReconnect(BleBluetoothDeviceModel d) {
+    if (_manualDisconnect || _reconnectTimer != null || _isReconnecting) return;
+
+    if (_reconnectAttempts >= maxReconnectAttempts) {
+      debugPrint("❌ BLE max reconnect attempts reached. Manual reconnect required.");
+      _reconnectAttempts = 0;
+      _currentDeviceId = null;
+      _isAlreadyConnected = false;
+      onConnectionError?.call(
+          "Bluetooth device disconnected. Please reconnect manually.");
+      return;
+    }
+
+    _reconnectAttempts++;
+    _isReconnecting = true;
+    debugPrint(
+        "🔄 BLE auto-reconnect attempt $_reconnectAttempts/$maxReconnectAttempts in 5 seconds");
+
+    _reconnectTimer = Timer(const Duration(seconds: 5), () async {
+      _reconnectTimer = null;
+
+      if (_manualDisconnect || _isConnecting) {
+        _isReconnecting = false;
+        return;
+      }
+
+      final success = await connectToDevice(d, isRetry: true);
+      _isReconnecting = false;
+
+      if (success) {
+        _reconnectAttempts = 0;
+      } else if (!_manualDisconnect) {
+        _attemptReconnect(d); // schedule the next attempt, up to the limit
       }
     });
   }
 
-  /// ---------------- UPDATE DEVICE STATUS ----------------
-  Future<void> _updateDeviceStatus(String deviceId, BlueConnectionState state, BleBluetoothDeviceModel? device) async {
-    try {
-      providerState?.updateBleDeviceStatus(deviceId, state.index);
-      if (device != null) {
-        providerState?.updateBleConnectedDeviceStatus(device);
-      } else if (state == BlueConnectionState.disconnected) {
-        providerState?.updateBleConnectedDeviceStatus(null);
+  Future<void> _clearConnectionState() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _notifySubscription?.cancel();
+    _notifySubscription = null;
+    await _connectionSubscription?.cancel();
+    _connectionSubscription = null;
+    _writeChar = null;
+    _notifyChar = null;
+    _writeReady = false;
+
+    if (_connectedDevice != null) {
+      try {
+        await _connectedDevice!.device.disconnect();
+        await Future.delayed(const Duration(milliseconds: 1000));
+      } catch (e) {
+        debugPrint("⚠️ Error disconnecting BLE: $e");
       }
-    } catch (e) {
-      //debugPrint("⚠️ Error updating BLE status: $e");
+      _connectedDevice = null;
+    }
+    _isAlreadyConnected = false;
+  }
+
+  // ============================================================
+  // SERVICE DISCOVERY
+  // ============================================================
+
+  Future<bool> _discoverServicesWithRetry(
+      BleBluetoothDeviceModel d, {
+        int maxRetries = 3,
+      }) async {
+    final targets = supportedServiceUuids.map((u) => u.toLowerCase()).toSet();
+
+    for (int attempt = 1; attempt <= maxRetries; attempt++) {
+      debugPrint("🔍 BLE service discovery attempt $attempt/$maxRetries");
+      try {
+        if (!d.device.isConnected) {
+          debugPrint("❌ Device not connected during service discovery");
+          return false;
+        }
+
+        final services = await d.device.discoverServices();
+        debugPrint("📋 Found ${services.length} BLE services");
+
+        final found = services
+            .any((s) => targets.contains(s.uuid.toString().toLowerCase()));
+
+        if (found) {
+          await _processServices(services);
+          if (_writeChar != null || _notifyChar != null) {
+            debugPrint("✅ BLE communication characteristics configured");
+            return true;
+          }
+          debugPrint("⚠️ Service found but no usable characteristics");
+        } else {
+          debugPrint("⚠️ Supported BLE service not found");
+        }
+      } catch (e) {
+        debugPrint("❌ BLE service discovery attempt $attempt failed: $e");
+        if (attempt == maxRetries) return false;
+      }
+
+      if (attempt < maxRetries) {
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
+    }
+    return false;
+  }
+
+  Future<void> _processServices(List<BluetoothService> services) async {
+    final supported = supportedServiceUuids.map((u) => u.toLowerCase()).toSet();
+    final writeSet = writeUuids.map((u) => u.toLowerCase()).toSet();
+    final notifySet = notifyUuids.map((u) => u.toLowerCase()).toSet();
+
+    for (final service in services) {
+      if (!supported.contains(service.uuid.toString().toLowerCase())) continue;
+
+      for (final char in service.characteristics) {
+        final uuid = char.uuid.toString().toLowerCase();
+
+        if (_writeChar == null &&
+            writeSet.contains(uuid) &&
+            (char.properties.write || char.properties.writeWithoutResponse)) {
+          _writeChar = char;
+          _writeReady = true;
+          debugPrint("✅ BLE WRITE characteristic ready: $uuid");
+        }
+
+        if (_notifyChar == null &&
+            notifySet.contains(uuid) &&
+            (char.properties.notify || char.properties.indicate)) {
+          _notifyChar = char;
+          debugPrint("✅ BLE NOTIFY characteristic found: $uuid");
+          try {
+            await char.setNotifyValue(true);
+
+            await _notifySubscription?.cancel();
+            _notifySubscription = char.onValueReceived.listen((value) {
+              if (value.isEmpty) return;
+              debugPrint("📩 BLE RAW DATA length: ${value.length}");
+              _handleDeviceResponse(utf8.decode(value, allowMalformed: true));
+            });
+            _connectedDevice?.device
+                .cancelWhenDisconnected(_notifySubscription!);
+          } catch (e) {
+            debugPrint("⚠️ Could not enable BLE notifications: $e");
+            _notifyChar = null;
+          }
+        }
+      }
     }
   }
 
-  /// ---------------- WRITE METHOD ----------------
-  Future<bool> write(String payload, {bool silent = false, int maxRetries = 3}) async {
+  Future<void> _refreshCharacteristics() async {
+    final d = _connectedDevice;
+    if (d == null) return;
+    try {
+      final services = await d.device.discoverServices();
+      _writeChar = null; // re-bind to fresh characteristic objects
+      _writeReady = false;
+      await _processServices(services);
+    } catch (e) {
+      debugPrint("⚠️ Error refreshing BLE characteristics: $e");
+    }
+  }
+
+  // ============================================================
+  // WRITE
+  // ============================================================
+
+  Future<bool> write(String payload, {bool silent = false, int maxRetries = 3}) {
+    // Serialize writes so chunks from different payloads never interleave.
+    final result = _writeQueue.then((_) => _writeInternal(payload, silent, maxRetries));
+    _writeQueue = result.then<void>((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<bool> _writeInternal(String payload, bool silent, int maxRetries) async {
     if (_writeChar == null) {
       if (!silent) debugPrint("❌ BLE write characteristic not available");
       return false;
     }
-
     if (!_writeReady) {
       if (!silent) debugPrint("⚠️ BLE write not ready, waiting...");
       await Future.delayed(const Duration(milliseconds: 500));
     }
-
     if (_connectedDevice == null ||
         _connectedDevice!.connectionState != BlueConnectionState.connected) {
       if (!silent) debugPrint("❌ BLE device not connected");
       return false;
     }
 
+    final finalPayload = '*$payload#';
+    final bytes = utf8.encode('$finalPayload\r\n');
     int attempts = 0;
+
     while (attempts < maxRetries) {
       try {
-        final finalPayload = '*$payload#';
-        final dataWithTerminator = '$finalPayload\r\n';
-        final bytes = utf8.encode(dataWithTerminator);
+        final char = _writeChar;
+        if (char == null) throw StateError('Write characteristic lost.');
 
-        if (!silent) debugPrint("📤 [BLE] Sending: $finalPayload (Attempt ${attempts + 1})");
+        // Use write-with-response only when the characteristic supports it.
+        final withoutResponse = !char.properties.write;
 
-        await _writeChar!.write(bytes, withoutResponse: false);
+        if (!silent) {
+          debugPrint("📤 [BLE] Sending: $finalPayload (Attempt ${attempts + 1})");
+        }
+
+        for (int i = 0; i < bytes.length; i += writeChunkSize) {
+          final end = (i + writeChunkSize < bytes.length)
+              ? i + writeChunkSize
+              : bytes.length;
+          await char.write(bytes.sublist(i, end), withoutResponse: withoutResponse);
+          await Future.delayed(const Duration(milliseconds: writeChunkDelayMs));
+        }
+
         if (!silent) debugPrint("✅ [BLE] Sent successfully");
-
         _lastActivity = DateTime.now();
         await Future.delayed(const Duration(milliseconds: 100));
         return true;
-
       } catch (e) {
         attempts++;
-        if (!silent) debugPrint("❌ [BLE] Write Error (Attempt $attempts): $e");
-
+        if (!silent) debugPrint("❌ [BLE] Write error (Attempt $attempts): $e");
+        if (_connectedDevice == null) break;
         if (attempts < maxRetries) {
           await Future.delayed(const Duration(milliseconds: 500));
           await _refreshCharacteristics();
@@ -614,198 +844,95 @@ class BluetoothBleService {
     return false;
   }
 
-  /// ---------------- AUTO RECONNECT ----------------
-  void _attemptReconnect(BleBluetoothDeviceModel d) {
-    if (_reconnectTimer != null || _isReconnecting) return;
+  // ============================================================
+  // KEEP ALIVE (currently disabled in connectToDevice)
+  // ============================================================
 
-    if (_reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-      _reconnectAttempts++;
-      _isReconnecting = true;
-      //debugPrint("🔄 BLE Auto-reconnect attempt $_reconnectAttempts/$MAX_RECONNECT_ATTEMPTS in 5 seconds...");
-
-      _reconnectTimer = Timer(const Duration(seconds: 5), () async {
-        _reconnectTimer = null;
-
-        if (_connectedDevice == null && !_isConnecting) {
-          await Future.delayed(const Duration(seconds: 2));
-
-          final success = await connectToDevice(d);
-          _isReconnecting = false;
-
-          if (!success && _reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-            //debugPrint("⚠️ BLE Reconnect failed, will retry on next disconnect");
-          } else if (!success) {
-            //debugPrint("❌ BLE All reconnect attempts failed");
-            _reconnectAttempts = 0;
-            _currentDeviceId = null;
-            _isAlreadyConnected = false;
-          }
-        } else {
-          _isReconnecting = false;
-        }
-      });
-    } else {
-      //debugPrint("❌ BLE Max reconnect attempts reached. Manual reconnect required.");
-      _reconnectAttempts = 0;
-      _currentDeviceId = null;
-      _isReconnecting = false;
-      _isAlreadyConnected = false;
-    }
-  }
-
-  /// ---------------- CLEAR CONNECTION STATE ----------------
-  Future<void> _clearConnectionState() async {
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+  void _startKeepAlive() {
     _stopKeepAlive();
-
-    await _notifySubscription?.cancel();
-    _notifySubscription = null;
-
-    await _connectionSubscription?.cancel();
-    _connectionSubscription = null;
-
-    _writeChar = null;
-    _notifyChar = null;
-    _writeReady = false;
-
-    if (_connectedDevice != null) {
-      try {
-        await _connectedDevice!.device.disconnect();
-        await Future.delayed(const Duration(milliseconds: 1000));
-      } catch (e) {
-        //debugPrint("⚠️ Error disconnecting BLE: $e");
-      }
-      _connectedDevice = null;
-    }
-
-    _isAlreadyConnected = false;
-  }
-
-  /// ---------------- DISCOVER SERVICES WITH RETRY ----------------
-  Future<bool> _discoverServicesWithRetry(BleBluetoothDeviceModel d, {int maxRetries = 3}) async {
-    for (int attempt = 1; attempt <= maxRetries; attempt++) {
-      //debugPrint("🔍 BLE Service discovery attempt $attempt/$maxRetries");
-
-      try {
-        // Check if still connected
-        final isConnected = await d.device.isConnected;
-        if (!isConnected) {
-          //debugPrint("❌ Device not connected during service discovery");
-          return false;
-        }
-
-        final services = await d.device.discoverServices();
-        //debugPrint("📋 Found ${services.length} BLE services");
-
-        for (var service in services) {
-          //debugPrint("BLE Service: ${service.uuid}");
-        }
-
-        bool foundCustomService = services.any(
-                (s) => s.uuid.toString().toLowerCase() == serviceUuid.toLowerCase()
-        );
-
-        if (foundCustomService) {
-          //debugPrint("✅ Found BLE custom service on attempt $attempt");
-          await _processServices(services);
-          return true;
-        }
-
-        if (attempt < maxRetries) {
-          //debugPrint("⚠️ BLE Custom service not found, retrying in 1 second...");
-          await Future.delayed(const Duration(seconds: 1));
-        }
-
-      } catch (e) {
-        //debugPrint("❌ BLE Service discovery attempt $attempt failed: $e");
-        if (attempt < maxRetries) {
-          await Future.delayed(const Duration(seconds: 1));
-        }
-      }
-    }
-
-    //debugPrint("❌ BLE Custom service not found after $maxRetries attempts");
-    return false;
-  }
-
-  /// ---------------- PROCESS SERVICES ----------------
-  Future<void> _processServices(List<BluetoothService> services) async {
-    for (var service in services) {
-      if (service.uuid.toString().toLowerCase() == serviceUuid.toLowerCase()) {
-        //debugPrint("✅ BLE Target Service Found: ${service.uuid}");
-        //debugPrint("📊 Found ${service.characteristics.length} BLE characteristics");
-
-        for (var char in service.characteristics) {
-          final uuid = char.uuid.toString().toLowerCase();
-          //debugPrint("  BLE Characteristic: $uuid");
-          //debugPrint("    Properties: ${char.properties}");
-
-          if (writeUuids.contains(uuid) && (char.properties.write || char.properties.writeWithoutResponse)) {
-            if (_writeChar == null) {
-              _writeChar = char;
-              _writeReady = true;
-              //debugPrint("✅ BLE Write characteristic ready: $uuid");
-            }
+    _keepAliveTimer =
+        Timer.periodic(const Duration(seconds: keepAliveInterval), (timer) async {
+          if (_isReceivingMessage) return;
+          if (_connectedDevice != null &&
+              _connectedDevice!.connectionState == BlueConnectionState.connected &&
+              _writeChar != null) {
+            await _sendKeepAlive();
+          } else {
+            _stopKeepAlive();
           }
+        });
+  }
 
-          if (notifyUuids.contains(uuid) && char.properties.notify) {
-            if (_notifyChar == null) {
-              _notifyChar = char;
-              //debugPrint("✅ BLE Notify characteristic found: $uuid");
+  void _stopKeepAlive() {
+    _keepAliveTimer?.cancel();
+    _keepAliveTimer = null;
+  }
 
-              try {
-                await _notifyChar!.setNotifyValue(true);
-                //debugPrint("✅ BLE Notify enabled successfully");
-
-                _notifySubscription = _notifyChar!.onValueReceived.listen((value) {
-                  final response = String.fromCharCodes(value);
-                  //debugPrint("📩 BLE Device Response: $response");
-                  _handleDeviceResponse(response);
-                });
-              } catch (e) {
-                //debugPrint("⚠️ Could not enable BLE notifications: $e");
-              }
-            }
-          }
-        }
-      }
+  Future<bool> _sendKeepAlive() async {
+    if (_writeChar == null) return false;
+    try {
+      final bytes = utf8.encode("*STATUS#\r\n");
+      await _writeChar!
+          .write(bytes, withoutResponse: !_writeChar!.properties.write);
+      _lastActivity = DateTime.now();
+      return true;
+    } catch (e) {
+      debugPrint("❌ Keep-alive failed: $e");
+      return false;
     }
   }
 
-  /// ---------------- REFRESH CHARACTERISTICS ----------------
-  Future<void> _refreshCharacteristics() async {
-    if (_connectedDevice != null) {
-      try {
-        final services = await _connectedDevice!.device.discoverServices();
-        await _processServices(services);
-      } catch (e) {
-        //debugPrint("⚠️ Error refreshing BLE characteristics: $e");
-      }
-    }
-  }
+  // ============================================================
+  // RESPONSE HANDLING
+  // ============================================================
 
-  /// ---------------- HANDLE DEVICE RESPONSE ----------------
   void _handleDeviceResponse(String response) {
-    //debugPrint("📱 Processing BLE device response: $response");
+    debugPrint("📱 Processing BLE device response: $response");
     _lastActivity = DateTime.now();
+    _isReceivingMessage = true;
 
-    // If we're receiving data, we must be connected
     if (!_isAlreadyConnected && _connectedDevice != null) {
-      //debugPrint("✅ Received data - marking as connected");
       _isAlreadyConnected = true;
       _connectedDevice!.connectionState = BlueConnectionState.connected;
     }
 
+    if (response.isNotEmpty && response[0] == '*' && _buffer.isNotEmpty) {
+      debugPrint("⚠️ New message started while old buffer was incomplete — discarding");
+      _buffer = '';
+    }
+
     _buffer += response;
+
+    _bufferStaleTimer?.cancel();
+    _bufferStaleTimer =
+        Timer(const Duration(milliseconds: bufferStaleTimeoutMS), () {
+          if (_buffer.isNotEmpty) {
+            debugPrint("⏱️ Buffer stale — clearing: $_buffer");
+            _buffer = '';
+          }
+          _isReceivingMessage = false;
+        });
+
     _parseBuffer();
   }
 
-  /// ---------------- PARSE BUFFER ----------------
   void _parseBuffer() {
-    //debugPrint('BLE _buffer----> $_buffer');
-
     if (_buffer.isEmpty) return;
+
+    if (_buffer[0] == '*' &&
+        !_buffer.startsWith('*Start') &&
+        _buffer[_buffer.length - 1] == '#') {
+      final sliced = _buffer.substring(1, _buffer.length - 1);
+      final result = Constants.validatePayloadWithCrc(sliced);
+
+      if (result != null) {
+        _processData(result);
+        _isReceivingMessage = false;
+      } else {
+        debugPrint('⚠️ CRC mismatch — likely dropped BLE packet(s). Discarding buffer.');
+      }
+      _buffer = '';
+    }
 
     while (_buffer.contains('*Start') && _buffer.contains('#End')) {
       final start = _buffer.indexOf('*Start');
@@ -819,38 +946,25 @@ class BluetoothBleService {
         break;
       }
     }
+
+    if (_buffer.isEmpty) _isReceivingMessage = false;
   }
 
-  /// ---------------- PROCESS DATA ----------------
   void _processData(String jsonString) {
-    //debugPrint("BLE _processData call $jsonString");
+    debugPrint("BLE _processData call $jsonString");
     try {
       final data = json.decode(jsonString);
       final jsonStr = json.encode(data);
 
+      MqttService().onMqttPayloadReceived(jsonString);
       providerState?.updateReceivedPayload(jsonStr, false);
 
       switch (data['mC'].toString()) {
         case '7300':
-          final rawList = data["cM"]?["7301"]?["ListOfWifi"];
-          final wifiStatus = data["cM"]?["7301"]?["Status"];
-          final interfaceType = data["cM"]?["7301"]?["InterfaceType"];
-          final ipAddress = data["cM"]?["7301"]?["IpAddress"];
-
-          providerState?.updateWifiStatus(wifiStatus, false);
-          providerState?.updateInterfaceType(interfaceType);
-          providerState?.updateIpAddress(ipAddress);
-
-          if (rawList is List) {
-            final wifiList = rawList.map<Map<String, dynamic>>((e) => Map<String, dynamic>.from(e)).toList();
-            providerState?.updateWifiList(wifiList);
-          }
+          _handleWifiInfo(data);
           break;
         case '4200':
-          final message = data['cM']?.entries.first.value['Message']?.trim();
-          if (message != null) {
-            providerState?.updateWifiMessage(message);
-          }
+          _handleWifiUpdateResponse(data);
           break;
         case '6600':
           providerState?.updateReceivedPayload(jsonStr, false);
@@ -860,23 +974,61 @@ class BluetoothBleService {
           break;
       }
     } catch (e) {
-      //debugPrint("Error parsing BLE JSON: $e");
+      debugPrint("Error parsing BLE JSON: $e");
     }
   }
 
-  /// ---------------- SHOW CONFIGURATION INSTRUCTIONS ----------------
-  void _showConfigurationInstructions() {
-    debugPrint("""
-  ═══════════════════════════════════════════════════════════
-  📱 BLE DEVICE CONFIGURATION MODE REQUIRED
-  ═══════════════════════════════════════════════════════════
-  Please ensure your device is in configuration mode.
-  """);
+  void _handleWifiInfo(dynamic data) {
+    final rawList = data["cM"]?["7301"]?["ListOfWifi"];
+    final wifiStatus = data["cM"]?["7301"]?["Status"];
+    final interfaceType = data["cM"]?["7301"]?["InterfaceType"];
+    final ipAddress = data["cM"]?["7301"]?["IpAddress"];
+
+    providerState?.updateWifiStatus(wifiStatus, false);
+    providerState?.updateInterfaceType(interfaceType);
+    providerState?.updateIpAddress(ipAddress);
+
+    if (rawList is List) {
+      final wifiList = rawList
+          .map<Map<String, dynamic>>((e) => Map<String, dynamic>.from(e))
+          .toList();
+      providerState?.updateWifiList(wifiList);
+    }
   }
 
-  /// ---------------- DISCONNECT ----------------
+  void _handleWifiUpdateResponse(dynamic data) {
+    final entry = data['cM']?.entries.first.value;
+    final code = entry?['Code']?.toString();
+    final name = (entry?['Name'] ?? entry?['Message'])?.toString().trim() ?? '';
+
+    debugPrint("📱 WiFi Response - Code: $code, Name: $name");
+
+    if (code == '2') {
+      debugPrint("⚠️ Ignoring malformed-command error.");
+      return;
+    }
+
+    final isSuccess = name.toUpperCase().startsWith('SUCCESS');
+    final cleanMessage =
+    name.contains(':') ? name.split(':').skip(1).join(':').trim() : name;
+    final displayMessage = cleanMessage.isNotEmpty ? cleanMessage : name;
+
+    providerState?.updateWifiMessage(displayMessage);
+    onWifiUpdateResult?.call(displayMessage, isSuccess);
+  }
+
+  void _showConfigurationInstructions() {
+    debugPrint("📱 BLE device configuration mode required. "
+        "Please ensure your device is in configuration mode.");
+  }
+
+  // ============================================================
+  // DISCONNECT / CLEANUP
+  // ============================================================
+
   Future<void> disconnect(BleBluetoothDeviceModel d) async {
-    //debugPrint("🔌 Manually disconnecting from BLE device");
+    debugPrint("🔌 Manual BLE disconnect requested");
+    _manualDisconnect = true;
     _stopKeepAlive();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -891,26 +1043,51 @@ class BluetoothBleService {
     try {
       await d.device.disconnect();
     } catch (e) {
-      //debugPrint("⚠️ Error during BLE disconnect: $e");
+      debugPrint("⚠️ Error during BLE disconnect: $e");
     }
 
     d.connectionState = BlueConnectionState.disconnected;
     _resetConnection();
+
     try {
+      providerState?.updateBleDeviceStatus(
+          d.deviceId, BlueConnectionState.disconnected.index);
       providerState?.updateBleConnectedDeviceStatus(null);
     } catch (e) {
-      //debugPrint("⚠️ Error updating BLE status: $e");
+      debugPrint("⚠️ Error updating BLE status: $e");
+    }
+    // _manualDisconnect is cleared on the next user-initiated connect.
+  }
+
+  /// Stops everything: scan, pending reconnects, a connect in flight and
+  /// any open connection. Nothing is reported to the UI afterwards.
+  Future<void> disconnectAll() async {
+    _manualDisconnect = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempts = 0;
+    _isReconnecting = false;
+
+    await stopScan();
+
+    final device = _connectedDevice;
+    if (device != null) {
+      await disconnect(device);
+    } else {
+      _currentDeviceId = null;
     }
   }
 
-  /// ---------------- RESET ----------------
   void _resetConnection() {
     _stopKeepAlive();
+    _bufferStaleTimer?.cancel();
+    _bufferStaleTimer = null;
     _writeReady = false;
     _writeChar = null;
     _notifyChar = null;
     _connectedDevice = null;
     _buffer = '';
+    _isReceivingMessage = false;
     _notifySubscription?.cancel();
     _notifySubscription = null;
     _connectionSubscription?.cancel();
@@ -918,770 +1095,39 @@ class BluetoothBleService {
     _isAlreadyConnected = false;
   }
 
-  /// ---------------- RECONNECT ----------------
-  Future<bool> reconnect() async {
-    if (_connectedDevice == null) {
-      //debugPrint("❌ No BLE device to reconnect");
-      return false;
-    }
-
-    //debugPrint("🔄 Attempting to reconnect BLE...");
-    return await connectToDevice(_connectedDevice!);
-  }
-
-  /// ---------------- DISPOSE ----------------
   Future<void> dispose() async {
-    _stopKeepAlive();
+    _manualDisconnect = true;
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     await stopScan();
     await _adapterSubscription?.cancel();
+    _adapterSubscription = null;
     _resetConnection();
+    onDeviceFound = null;
+    onNoDeviceFound = null;
+    onPairingRequired = null;
+    onConnectionError = null;
+    onBluetoothDisabled = null;
+    onWifiUpdateResult = null;
   }
 
-  /// ---------------- GETTERS ----------------
+  // ============================================================
+  // GETTERS
+  // ============================================================
+
   List<BleBluetoothDeviceModel> get devices => _devices;
-
-  bool get isConnected => _connectedDevice != null &&
-      _writeChar != null &&
-      _notifyChar != null &&
-      _connectedDevice!.connectionState == BlueConnectionState.connected;
-
+  bool get isConnected =>
+      _connectedDevice != null &&
+          _writeChar != null &&
+          _notifyChar != null &&
+          _connectedDevice!.connectionState == BlueConnectionState.connected;
   bool get isWriteReady => _writeReady;
   BleBluetoothDeviceModel? get connectedDevice => _connectedDevice;
   bool get isScanning => _isScanning;
   bool get isConnecting => _isConnecting;
   bool get isReconnecting => _isReconnecting;
+  bool get isReceivingMessage => _isReceivingMessage;
   String? get currentDeviceId => _currentDeviceId;
   DateTime? get lastActivity => _lastActivity;
   bool get isAlreadyConnected => _isAlreadyConnected;
 }
-
-/*class BluetoothBleService {
-
-  static BluetoothBleService? _instance;
-  BluetoothBleService._internal();
-  VoidCallback? onDeviceFound;
-
-  factory BluetoothBleService() {
-    _instance ??= BluetoothBleService._internal();
-    return _instance!;
-  }
-
-  /// ---------------- VARIABLES ----------------
-  static const String serviceUuid = "12345678-1234-5678-1234-56789abcdef0";
-  static const String writeUuid = "12345678-1234-5678-1234-56789abcdef1";
-  static const String notifyUuid = "12345678-1234-5678-1234-56789abcdef2";
-
-  StreamSubscription<List<ScanResult>>? _scanSubscription;
-  StreamSubscription<BluetoothAdapterState>? _adapterSubscription;
-  StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
-  StreamSubscription<List<int>>? _notifySubscription;
-
-  final List<BleBluetoothDeviceModel> _devices = [];
-  MqttPayloadProvider? providerState;
-
-  bool _isScanning = false;
-  bool _writeReady = false;
-
-  BleBluetoothDeviceModel? _connectedDevice;
-  BluetoothCharacteristic? _writeChar;
-  BluetoothCharacteristic? _notifyChar;
-
-  /// ---------------- INIT ----------------
-  Future<void> initializeBleService({required MqttPayloadProvider state}) async {
-    providerState = state;
-
-    _adapterSubscription =
-        FlutterBluePlus.adapterState.listen((adapterState) {
-          //debugPrint("🔵 Bluetooth State: $adapterState");
-          if (adapterState != BluetoothAdapterState.on) {
-            //debugPrint("⚠️ Bluetooth is not on! State: $adapterState");
-          }
-        });
-  }
-
-  /// ---------------- PERMISSIONS ----------------
-  Future<bool> requestPermissions() async {
-    if (!Platform.isAndroid) return true;
-
-    final androidInfo = await DeviceInfoPlugin().androidInfo;
-    final sdkInt = androidInfo.version.sdkInt;
-
-    final permissions = [
-      if (sdkInt >= 31) ...[
-        Permission.bluetoothScan,
-        Permission.bluetoothConnect,
-        Permission.bluetoothAdvertise,
-      ] else
-        Permission.bluetooth,
-      Permission.location,
-    ];
-
-    final result = await permissions.request();
-
-    bool allGranted = true;
-    for (var permission in permissions) {
-      final status = await permission.status;
-      if (status.isDenied || status.isPermanentlyDenied) {
-        //debugPrint("❌ Permission denied: $permission");
-        allGranted = false;
-      } else {
-        //debugPrint("✅ Permission granted: $permission");
-      }
-    }
-
-    if (!allGranted) {
-      //debugPrint("❌ Not all permissions granted");
-      return false;
-    }
-
-    return true;
-  }
-
-  /// ---------------- CHECK BLUETOOTH ----------------
-  Future<bool> checkBluetooth() async {
-    if (!await FlutterBluePlus.isSupported) {
-      //debugPrint("❌ BLE not supported on this device");
-      return false;
-    }
-
-    final state = await FlutterBluePlus.adapterState.first;
-    //debugPrint("📱 Bluetooth Adapter State: $state");
-
-    if (state != BluetoothAdapterState.on) {
-      //debugPrint("❌ Bluetooth is not ON. Please enable Bluetooth");
-      return false;
-    }
-
-    return true;
-  }
-
-  /// ---------------- START SCAN ----------------
-  Future<void> startScan({
-    String? deviceNameFilter,
-    String? macAddressFilter,
-    Duration? timeout,
-  }) async {
-    //debugPrint("🔍 Starting scan process...");
-    //debugPrint("🔍 Using device name filter: $deviceNameFilter");
-    //debugPrint("🔍 Using MAC address filter: $macAddressFilter");
-
-    if (_isScanning) {
-      //debugPrint("⚠️ Scan already in progress");
-      return;
-    }
-
-    //debugPrint("📱 Requesting permissions...");
-    if (!await requestPermissions()) {
-      //debugPrint("❌ Permissions not granted");
-      return;
-    }
-
-    //debugPrint("📱 Checking Bluetooth...");
-    if (!await checkBluetooth()) {
-      //debugPrint("❌ Bluetooth not available");
-      return;
-    }
-
-    //debugPrint("🧹 Clearing previous devices...");
-    _devices.clear();
-    providerState?.updateBlePairedDevices([]);
-
-    //debugPrint("🛑 Stopping any existing scan...");
-    await stopScan();
-
-    _isScanning = true;
-    //debugPrint("🔍 BLE Scan Started - Looking for devices with service: $serviceUuid");
-
-    try {
-      await FlutterBluePlus.startScan(
-        withServices: [Guid(serviceUuid)],
-        timeout: timeout ?? const Duration(seconds: 15),
-      );
-      //debugPrint("✅ Scan started successfully");
-
-      _scanSubscription = FlutterBluePlus.scanResults.listen((List<ScanResult> results) {
-        //debugPrint("📡 Received ${results.length} scan results");
-
-        for (final r in results) {
-          final device = r.device;
-          final name = device.platformName;
-          final macAddress = device.remoteId.str;
-          final macAddressNoColons = macAddress.replaceAll(":", "").toUpperCase();
-
-          //debugPrint("============ DEVICE FOUND ============");
-          //debugPrint("Name: $name");
-          //debugPrint("MAC Address: $macAddress");
-          //debugPrint("MAC (no colons): $macAddressNoColons");
-          //debugPrint("RSSI: ${r.rssi}");
-          //debugPrint("======================================");
-
-          *//*bool shouldInclude = true;
-
-          if (deviceNameFilter != null && deviceNameFilter.isNotEmpty) {
-            if (name.isEmpty) {
-              //debugPrint("⏭️ Skipping device - no name provided");
-              shouldInclude = false;
-            } else {
-              final nameLower = name.toLowerCase();
-              final filterLower = deviceNameFilter.toLowerCase();
-
-              if (!nameLower.contains(filterLower)) {
-                //debugPrint("⏭️ Skipping device - name '$name' doesn't contain filter '$deviceNameFilter'");
-                shouldInclude = false;
-              } else {
-                //debugPrint("✅ Device name matches filter: $name");
-              }
-            }
-          }
-
-          if (shouldInclude && macAddressFilter != null && macAddressFilter.isNotEmpty) {
-            final filterMac = macAddressFilter.replaceAll(":", "").toUpperCase();
-            final deviceMac = macAddressNoColons;
-
-            if (deviceMac.contains(filterMac) || filterMac.contains(deviceMac)) {
-              //debugPrint("✅ Device MAC address matches filter: $macAddress");
-            } else {
-              //debugPrint("⏭️ Skipping device - MAC address '$macAddress' doesn't match filter '$macAddressFilter'");
-              shouldInclude = false;
-            }
-          }
-
-          if (!shouldInclude) {
-            continue;
-          }*//*
-
-          final exists = _devices.any((d) => d.device.remoteId.str == device.remoteId.str);
-
-          if (!exists) {
-            //debugPrint("➕ Adding new device: $name ($macAddress)");
-
-            final newDevice = BleBluetoothDeviceModel(
-              device: device,
-              connectionState: BlueConnectionState.disconnected,
-            );
-
-            _devices.add(newDevice);
-
-            final updatedDevices = List<BleBluetoothDeviceModel>.from(_devices);
-            providerState?.updateBlePairedDevices(updatedDevices);
-            onDeviceFound?.call();
-
-            //debugPrint("✅ Device added successfully. Total devices: ${_devices.length}");
-          } else {
-            //debugPrint("⏭️ Device already in list: $name");
-          }
-        }
-      });
-
-      FlutterBluePlus.isScanning.listen((isScanning) {
-        if (!isScanning && _isScanning) {
-          //debugPrint("🛑 BLE Scan automatically stopped");
-          _isScanning = false;
-          _scanSubscription?.cancel();
-          _scanSubscription = null;
-        }
-      });
-
-    } catch (e) {
-      //debugPrint("❌ Error starting scan: $e");
-      _isScanning = false;
-      rethrow;
-    }
-  }
-
-  /// ---------------- STOP SCAN ----------------
-  Future<void> stopScan() async {
-    if (!_isScanning) {
-      //debugPrint("ℹ️ No active scan to stop");
-      return;
-    }
-
-    _isScanning = false;
-    //debugPrint("🛑 Stopping BLE Scan...");
-
-    try {
-      await _scanSubscription?.cancel();
-      _scanSubscription = null;
-      await FlutterBluePlus.stopScan();
-      //debugPrint("✅ BLE Scan stopped successfully");
-    } catch (e) {
-      //debugPrint("❌ Error stopping scan: $e");
-    }
-  }
-
-  /// ---------------- CONNECT ----------------
-  Future<void> connectToDevice(BleBluetoothDeviceModel d) async {
-    //debugPrint("🔌 Attempting to connect to device: ${d.device.platformName}");
-
-    try {
-      await requestPermissions();
-      await FlutterBluePlus.stopScan();
-
-      providerState?.updateBleDeviceStatus(
-          d.device.remoteId.str, BlueConnectionState.connecting.index);
-
-      //debugPrint("🔗 Connecting to ${d.device.remoteId.str}...");
-      await d.device.connect(
-        timeout: const Duration(seconds: 25),
-        autoConnect: false,
-        license: License.free,
-      );
-      //debugPrint("✅ Connected successfully");
-
-      _connectedDevice = d;
-      _writeReady = false;
-
-      await Future.delayed(const Duration(milliseconds: 500));
-
-      //debugPrint("📡 Requesting MTU 247...");
-      await d.device.requestMtu(247);
-      //debugPrint("✅ MTU request sent");
-
-      await Future.delayed(const Duration(milliseconds: 500));
-
-      //debugPrint("🔍 Discovering services...");
-      await _discoverServices(d);
-
-      if (_writeChar == null) {
-        //debugPrint("⚠️ Write characteristic not found!");
-      }
-
-      if (_notifyChar == null) {
-        //debugPrint("⚠️ Notify characteristic not found or couldn't be enabled");
-        //debugPrint("⚠️ Device will still be connected but notifications won't work");
-      }
-
-      _connectionSubscription = d.device.connectionState.listen((state) {
-        //debugPrint("📱 Connection State: $state");
-        if (state == BluetoothConnectionState.disconnected) {
-          //debugPrint("🔌 Device disconnected");
-          _resetConnection();
-          providerState?.updateBleDeviceStatus(
-              d.device.remoteId.str,
-              BlueConnectionState.disconnected.index);
-        }
-      });
-
-      providerState?.updateBleDeviceStatus(d.device.remoteId.str,
-          BlueConnectionState.connected.index);
-      providerState?.updateBleConnectedDeviceStatus(d);
-
-      //debugPrint("✅ Connection complete");
-      //debugPrint("📊 Connection status - Write: ${_writeChar != null}, Notify: ${_notifyChar != null}");
-
-    } catch (e) {
-      //debugPrint("❌ BLE Connection Failed: $e");
-      _resetConnection();
-    }
-  }
-
-  /// ---------------- DISCOVER SERVICES ----------------
-  Future<void> _discoverServices(BleBluetoothDeviceModel d) async {
-    //debugPrint("🔍 Discovering services for ${d.device.platformName}...");
-
-    final services = await d.device.discoverServices();
-    //debugPrint("📋 Found ${services.length} services");
-
-    for (var service in services) {
-      //debugPrint("Service: ${service.uuid}");
-
-      if (service.uuid.toString().toLowerCase() == serviceUuid.toLowerCase()) {
-        //debugPrint("✅ Target Service Found: ${service.uuid}");
-
-        // Debug all characteristics
-        for (var char in service.characteristics) {
-          final uuid = char.uuid.toString().toLowerCase();
-          //debugPrint("  Characteristic: $uuid");
-          //debugPrint("    Properties: ${char.properties}");
-          //debugPrint("    Descriptors: ${char.descriptors.length}");
-
-          for (var desc in char.descriptors) {
-            //debugPrint("      Descriptor: ${desc.uuid}");
-          }
-        }
-
-        // Find write characteristic
-        for (var char in service.characteristics) {
-          final uuid = char.uuid.toString().toLowerCase();
-          if (uuid == writeUuid.toLowerCase()) {
-            _writeChar = char;
-            _writeReady = true;
-            //debugPrint("✅ Write characteristic ready: $uuid");
-            break;
-          }
-        }
-
-        // Setup notify characteristic
-        await _setupNotifyCharacteristic(service);
-      }
-    }
-  }
-
-  /// ---------------- SETUP NOTIFY CHARACTERISTIC ----------------
-  Future<void> _setupNotifyCharacteristic(BluetoothService service) async {
-    //debugPrint("🔔 Setting up notify characteristic...");
-
-    List<BluetoothCharacteristic> notifyCharacteristics = [];
-
-    for (var char in service.characteristics) {
-      final uuid = char.uuid.toString().toLowerCase();
-      if (char.properties.notify) {
-        notifyCharacteristics.add(char);
-        //debugPrint("📋 Found notify characteristic: $uuid");
-        //debugPrint("   Descriptors count: ${char.descriptors.length}");
-
-        for (var desc in char.descriptors) {
-          //debugPrint("     Descriptor UUID: ${desc.uuid}");
-        }
-      }
-    }
-
-    if (notifyCharacteristics.isEmpty) {
-      //debugPrint("⚠️ No notify characteristics found");
-      return;
-    }
-
-    // Try each notify characteristic
-    for (var char in notifyCharacteristics) {
-      final uuid = char.uuid.toString().toLowerCase();
-      //debugPrint("🔍 Trying to enable notifications for: $uuid");
-
-      // Add a small delay between attempts
-      await Future.delayed(const Duration(milliseconds: 300));
-
-      try {
-        bool success = await _enableNotificationsWithFallback(char, service);
-
-        if (success && _notifyChar != null) {
-          _notifySubscription = _notifyChar!.onValueReceived.listen((value) {
-            final response = String.fromCharCodes(value);
-            //debugPrint("📩 Device Response: $response");
-            _handleDeviceResponse(response);
-          });
-          //debugPrint("✅ Notify enabled successfully for $uuid");
-          return;
-        }
-      } catch (e) {
-        //debugPrint("❌ Failed to enable notifications for $uuid: $e");
-      }
-    }
-
-    //debugPrint("❌ Could not enable notifications on any characteristic");
-  }
-
-  /// ---------------- ENABLE NOTIFICATIONS WITH FALLBACK ----------------
-  Future<bool> _enableNotificationsWithFallback(BluetoothCharacteristic characteristic, BluetoothService service) async {
-    // Find the CCCD descriptor
-    BluetoothDescriptor? cccdDescriptor;
-
-    //debugPrint("🔍 Looking for CCCD descriptor in ${characteristic.descriptors.length} descriptors");
-
-    for (var desc in characteristic.descriptors) {
-      final descUuid = desc.uuid.toString().toLowerCase();
-      //debugPrint("  Checking descriptor: $descUuid");
-
-      if (descUuid == "2902" ||
-          descUuid == "00002902-0000-1000-8000-00805f9b34fb") {
-        cccdDescriptor = desc;
-        //debugPrint("✅ Found CCCD descriptor! UUID: $descUuid");
-        break;
-      }
-    }
-
-    // APPROACH 1: Try listening without enabling (if device sends automatically)
-    try {
-      //debugPrint("📝 Trying to listen without explicit enable...");
-      _notifyChar = characteristic;
-      _notifySubscription = _notifyChar!.onValueReceived.listen((value) {
-        final response = String.fromCharCodes(value);
-        //debugPrint("📩 Device Response: $response");
-        _handleDeviceResponse(response);
-      });
-      //debugPrint("✅ Listening without explicit enable (device may auto-notify)");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ Auto-listen failed: $e");
-    }
-
-    if (cccdDescriptor == null) {
-      //debugPrint("⚠️ No CCCD descriptor found - trying setNotifyValue anyway");
-      try {
-        await characteristic.setNotifyValue(true);
-        _notifyChar = characteristic;
-        //debugPrint("✅ setNotifyValue successful (no CCCD)");
-        return true;
-      } catch (e) {
-        //debugPrint("❌ setNotifyValue failed: $e");
-        return false;
-      }
-    }
-
-    // APPROACH 2: Try reading the characteristic first (some devices need this)
-    if (characteristic.properties.read) {
-      try {
-        //debugPrint("📝 Attempting to read characteristic first...");
-        await characteristic.read();
-        await Future.delayed(const Duration(milliseconds: 100));
-
-        //debugPrint("📝 Writing to CCCD after read...");
-        await cccdDescriptor.write([0x01, 0x00]);
-        await Future.delayed(const Duration(milliseconds: 200));
-
-        _notifyChar = characteristic;
-        //debugPrint("✅ Notify enabled after read");
-        return true;
-      } catch (e) {
-        //debugPrint("❌ Read-then-write approach failed: $e");
-      }
-    }
-
-    // APPROACH 3: Try with a longer delay
-    try {
-      //debugPrint("📝 Waiting longer before CCCD write...");
-      await Future.delayed(const Duration(milliseconds: 500));
-
-      await cccdDescriptor.write([0x01, 0x00]);
-      await Future.delayed(const Duration(milliseconds: 200));
-
-      _notifyChar = characteristic;
-      //debugPrint("✅ Notify enabled after delay");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ Delayed write failed: $e");
-    }
-
-    // APPROACH 4: Try writing with different values
-    try {
-      //debugPrint("📝 Trying different CCCD values...");
-
-      // Try with reversed byte order
-      await cccdDescriptor.write([0x00, 0x01]);
-      await Future.delayed(const Duration(milliseconds: 200));
-
-      _notifyChar = characteristic;
-      //debugPrint("✅ Notify enabled with reversed bytes");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ Reversed bytes failed: $e");
-    }
-
-    // APPROACH 5: Try indications instead of notifications
-    try {
-      //debugPrint("📝 Trying to enable indications...");
-      await cccdDescriptor.write([0x02, 0x00]); // Indications
-      await Future.delayed(const Duration(milliseconds: 200));
-
-      _notifyChar = characteristic;
-      //debugPrint("✅ Indications enabled successfully");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ Indications failed: $e");
-    }
-
-    // APPROACH 6: Try both notifications and indications
-    try {
-      //debugPrint("📝 Trying both notifications and indications...");
-      await cccdDescriptor.write([0x03, 0x00]); // Both
-      await Future.delayed(const Duration(milliseconds: 200));
-
-      _notifyChar = characteristic;
-      //debugPrint("✅ Both notifications and indications enabled");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ Both failed: $e");
-    }
-
-    // APPROACH 7: Try setNotifyValue
-    try {
-      //debugPrint("📝 Attempting setNotifyValue...");
-      await characteristic.setNotifyValue(true);
-      _notifyChar = characteristic;
-      //debugPrint("✅ setNotifyValue successful");
-      return true;
-    } catch (e) {
-      //debugPrint("❌ setNotifyValue failed: $e");
-    }
-
-    // APPROACH 8: Try writing to a control characteristic first if exists
-    try {
-      //debugPrint("📝 Looking for control characteristic...");
-      for (var c in service.characteristics) {
-        if (c.properties.write || c.properties.writeWithoutResponse) {
-          if (c.uuid != characteristic.uuid) {
-            //debugPrint("📝 Writing to control characteristic: ${c.uuid}");
-            await c.write([0x01], withoutResponse: true);
-            await Future.delayed(const Duration(milliseconds: 100));
-
-            await cccdDescriptor.write([0x01, 0x00]);
-            await Future.delayed(const Duration(milliseconds: 200));
-
-            _notifyChar = characteristic;
-            //debugPrint("✅ Notify enabled after control write");
-            return true;
-          }
-        }
-      }
-    } catch (e) {
-      //debugPrint("❌ Control characteristic approach failed: $e");
-    }
-
-    //debugPrint("❌ All notification enabling methods failed for ${characteristic.uuid}");
-    return false;
-  }
-
-  /// ---------------- HANDLE DEVICE RESPONSE ----------------
-  void _handleDeviceResponse(String response) {
-    //debugPrint("📱 Processing device response: $response");
-    // Add your response handling logic here
-  }
-
-
-  /// ---------------- WRITE NORMAL (Enhanced) ----------------
-  Future<void> write(String payload, {bool withResponse = true}) async {
-    //debugPrint("📤 Attempting to write: $payload");
-
-    // First, prepare for write
-    bool isReady = await prepareWrite();
-    if (!isReady) {
-      //debugPrint("❌ Cannot write: device not ready");
-      return;
-    }
-
-    try {
-      // Convert string to bytes
-      final finalPayload = '*$payload#';
-      List<int> bytes = finalPayload.codeUnits;
-      //debugPrint("📤 Sending: $finalPayload");
-      //debugPrint("📤 Bytes: $bytes");
-      //debugPrint("📤 Length: ${bytes.length} bytes");
-
-      // Try to write with the appropriate method
-      if (withResponse && _writeChar!.properties.write) {
-        // Use write with response
-        await _writeChar!.write(bytes, withoutResponse: false);
-        //debugPrint("✅ Message sent successfully (with response)");
-      } else if (_writeChar!.properties.writeWithoutResponse) {
-        // Use write without response
-        await _writeChar!.write(bytes, withoutResponse: true);
-        //debugPrint("✅ Message sent successfully (without response)");
-      } else {
-        //debugPrint("❌ No suitable write method available");
-        //debugPrint("   Available properties: ${_writeChar!.properties}");
-      }
-
-    } catch (e) {
-      //debugPrint("❌ Write Error: $e");
-      // Try fallback: write without response
-      if (withResponse) {
-        //debugPrint("⚠️ Retrying without response...");
-        try {
-          final finalPayload = '*$payload#';
-          List<int> fallbackBytes = finalPayload.codeUnits;
-          await _writeChar!.write(fallbackBytes, withoutResponse: true);
-          //debugPrint("✅ Message sent successfully (fallback)");
-        } catch (e2) {
-          //debugPrint("❌ Fallback also failed: $e2");
-        }
-      }
-    }
-  }
-
-  /// ---------------- WRITE WITH NEWLINE ----------------
-  Future<void> writeWithNewline(String data) async {
-    await write("$data\r\n");
-  }
-
-  /// ---------------- PREPARE WRITE ----------------
-  Future<bool> prepareWrite() async {
-    if (_writeChar == null) {
-      //debugPrint("❌ Write characteristic not available");
-      return false;
-    }
-
-    if (_connectedDevice == null) {
-      //debugPrint("❌ No device connected");
-      return false;
-    }
-
-    try {
-      // Check connection state
-      final connectionState = await _connectedDevice!.device.connectionState.first;
-      if (connectionState != BluetoothConnectionState.connected) {
-        //debugPrint("❌ Device not connected. State: $connectionState");
-        return false;
-      }
-
-      // Verify characteristic properties
-      if (!_writeChar!.properties.write && !_writeChar!.properties.writeWithoutResponse) {
-        //debugPrint("❌ Write characteristic does not support writing!");
-        //debugPrint("   Properties: ${_writeChar!.properties}");
-        return false;
-      }
-
-      //debugPrint("✅ Write characteristic ready for writing");
-      //debugPrint("   UUID: ${_writeChar!.uuid}");
-      //debugPrint("   Properties: ${_writeChar!.properties}");
-      return true;
-
-    } catch (e) {
-      //debugPrint("❌ Error preparing write: $e");
-      return false;
-    }
-  }
-
-  /// ---------------- WRITE WIFI ----------------
-  Future<void> writeWifiCredentials(String ssid, String password) async {
-    if (_writeChar == null) {
-      //debugPrint("❌ Write characteristic not available");
-      return;
-    }
-
-    final payload = "$ssid,$password\n";
-    final bytes = payload.codeUnits;
-    const int maxChunk = 20;
-
-    //debugPrint("📤 Sending WiFi credentials (${bytes.length} bytes)");
-
-    for (int i = 0; i < bytes.length; i += maxChunk) {
-      int end = (i + maxChunk > bytes.length) ? bytes.length : i + maxChunk;
-      List<int> chunk = bytes.sublist(i, end);
-
-      await _writeChar!.write(chunk, withoutResponse: false);
-      //debugPrint("  Sent chunk ${(i ~/ maxChunk) + 1}: ${String.fromCharCodes(chunk)}");
-      await Future.delayed(const Duration(milliseconds: 50));
-    }
-
-    //debugPrint("✅ WiFi credentials sent successfully");
-  }
-
-  /// ---------------- DISCONNECT ----------------
-  Future<void> disconnect(BleBluetoothDeviceModel d) async {
-    await d.device.disconnect();
-    _resetConnection();
-    providerState?.updateBleConnectedDeviceStatus(null);
-  }
-
-  /// ---------------- RESET ----------------
-  void _resetConnection() {
-    _writeReady = false;
-    _writeChar = null;
-    _notifyChar = null;
-    _connectedDevice = null;
-    _notifySubscription?.cancel();
-    _notifySubscription = null;
-    _connectionSubscription?.cancel();
-    _connectionSubscription = null;
-  }
-
-  /// ---------------- DISPOSE ----------------
-  Future<void> dispose() async {
-    await stopScan();
-    await _adapterSubscription?.cancel();
-    _resetConnection();
-  }
-
-  /// ---------------- GETTERS ----------------
-  List<BleBluetoothDeviceModel> get devices => _devices;
-  bool get isConnected => _connectedDevice != null && _writeChar != null && _notifyChar != null;
-}*/

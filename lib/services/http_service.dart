@@ -18,10 +18,7 @@ class HttpService implements ApiService {
 
   HttpService._internal() {
     EncryptionHelper.init();
-
-    debugPrint(
-      '🟢 HttpService CREATED: ${identityHashCode(this)}',
-    );
+    debugPrint('🟢 HttpService CREATED: ${identityHashCode(this)}');
   }
 
   static final HttpService _instance = HttpService._internal();
@@ -34,225 +31,148 @@ class HttpService implements ApiService {
 
   IOClient? _client;
 
-  /// Flutter Web browser client.
-  ///
-  /// withCredentials = true allows the browser to send
-  /// HTTP-only cookies with cross-origin requests.
+  /// Web client WITH credentials. Use only for our own API origin,
+  /// because the browser rejects credentialed requests to servers
+  /// that answer with `Access-Control-Allow-Origin: *`.
   BrowserClient? _browserClient;
+
+  /// Web client WITHOUT credentials (for third-party / other origins).
+  BrowserClient? _plainBrowserClient;
 
   // ============================================================
   // REFRESH CONTROL
   // ============================================================
 
-  /// Single-flight refresh.
-  ///
-  /// If multiple API requests receive 401 at the same time,
-  /// only ONE refresh request is sent.
-  ///
-  /// All other requests wait for the same Future.
+  /// Single-flight refresh. If many requests get 401 together,
+  /// only ONE refresh request is sent and the rest wait for it.
   Future<String?>? _refreshFuture;
 
   /// Called when the session can no longer be refreshed.
   Future<void> Function()? onSessionExpired;
 
+  bool _isLoggingOut = false;
+
   // ============================================================
-  // WEB HTTP CLIENT
+  // HTTP CLIENTS
   // ============================================================
 
   BrowserClient _getBrowserClient() {
-    if (_browserClient != null) {
-      return _browserClient!;
-    }
+    if (_browserClient != null) return _browserClient!;
 
     final client = BrowserClient();
 
-    // IMPORTANT:
-    //
-    // On Web, the refresh token is stored as an HTTP-only cookie.
-    //
-    // Flutter/Dart cannot read an HTTP-only cookie.
-    //
-    // withCredentials=true tells the browser to automatically
-    // include cookies when calling the API.
+    // Web refresh token lives in an HTTP-only cookie. Dart cannot read it,
+    // but withCredentials=true makes the browser store and send it.
     client.withCredentials = true;
 
     _browserClient = client;
-
-    debugPrint(
-      '✅ Browser HTTP client initialized: '
-          '${identityHashCode(this)}',
-    );
-
+    debugPrint('✅ Browser HTTP client (credentials) initialized');
     return client;
   }
 
-  // ============================================================
-  // MOBILE HTTP CLIENT
-  // ============================================================
+  BrowserClient _getPlainBrowserClient() {
+    return _plainBrowserClient ??= BrowserClient(); // withCredentials = false
+  }
 
   IOClient _getMobileClient() {
-    if (_client != null) {
-      return _client!;
-    }
+    if (_client != null) return _client!;
 
     try {
       final httpClient = HttpClient();
 
-      // TEMPORARY ONLY.
-      //
-      // Remove this in production.
+      // TEMPORARY ONLY. Remove (or wrap in kDebugMode) before production.
       httpClient.badCertificateCallback =
-          (X509Certificate cert, String host, int port) {
-        return true;
-      };
+          (X509Certificate cert, String host, int port) => true;
 
-      httpClient.connectionTimeout =
-      const Duration(seconds: 30);
+      httpClient.connectionTimeout = const Duration(seconds: 30);
 
       _client = IOClient(httpClient);
-
-      debugPrint(
-        '✅ Mobile HTTP client initialized',
-      );
-
+      debugPrint('✅ Mobile HTTP client initialized');
       return _client!;
     } catch (e) {
-      debugPrint(
-        '❌ HTTP client error: $e',
-      );
-
+      debugPrint('❌ HTTP client error: $e');
       rethrow;
     }
   }
 
+  bool _isOwnApi(Uri uri) =>
+      uri.origin == Uri.parse(AppConstants.apiUrl).origin;
+
   // ============================================================
-  // ENCRYPT REQUEST
+  // ENCRYPT / DECRYPT
   // ============================================================
 
-  String _encryptRequestBody(
-      Map<String, dynamic> bodyData,
-      ) {
+  String _encryptRequestBody(Map<String, dynamic> bodyData) {
     try {
       final jsonString = jsonEncode(bodyData);
-
-      final encryptedData =
-      EncryptionHelper.encrypt(jsonString);
-
-      return jsonEncode({
-        'payload': encryptedData,
-      });
+      final encryptedData = EncryptionHelper.encrypt(jsonString);
+      return jsonEncode({'payload': encryptedData});
     } catch (e) {
-      debugPrint(
-        '❌ Failed to encrypt request body: $e',
-      );
-
+      debugPrint('❌ Failed to encrypt request body: $e');
       return jsonEncode(bodyData);
     }
   }
 
-  // ============================================================
-  // DECRYPT RESPONSE
-  // ============================================================
-
-  dynamic _decryptResponseBody(
-      String responseBody,
-      ) {
+  dynamic _decryptResponseBody(String responseBody) {
     try {
       final jsonResponse = jsonDecode(responseBody);
 
-      if (jsonResponse is Map &&
-          jsonResponse.containsKey('payload')) {
-        final encryptedPayload =
-        jsonResponse['payload'];
+      if (jsonResponse is Map && jsonResponse.containsKey('payload')) {
+        final encryptedPayload = jsonResponse['payload'];
 
         if (encryptedPayload is String &&
             encryptedPayload.isNotEmpty &&
-            EncryptionHelper.isEncrypted(
-              encryptedPayload,
-            )) {
-          final decryptedBody =
-          EncryptionHelper.decrypt(
-            encryptedPayload,
-          );
-
+            EncryptionHelper.isEncrypted(encryptedPayload)) {
+          final decryptedBody = EncryptionHelper.decrypt(encryptedPayload);
           return jsonDecode(decryptedBody);
         }
       }
 
       return jsonResponse;
     } catch (e) {
-      debugPrint(
-        '❌ Failed to decrypt/parse response: $e',
-      );
-
+      debugPrint('❌ Failed to decrypt/parse response: $e');
       return responseBody;
     }
   }
 
-  // ============================================================
-  // PROCESS RESPONSE
-  // ============================================================
-
-  Future<http.Response> _processResponse(
-      http.Response response,
-      ) async {
+  Future<http.Response> _processResponse(http.Response response) async {
     final body = response.body;
-
-    if (body.isEmpty) {
-      return response;
-    }
+    if (body.isEmpty) return response;
 
     try {
-      final decryptedData =
-      _decryptResponseBody(body);
+      final decryptedData = _decryptResponseBody(body);
 
-      final newHeaders =
-      Map<String, String>.from(response.headers)
+      final newHeaders = Map<String, String>.from(response.headers)
         ..remove('content-length');
 
       return http.Response(
-        decryptedData is String
-            ? decryptedData
-            : jsonEncode(decryptedData),
+        decryptedData is String ? decryptedData : jsonEncode(decryptedData),
         response.statusCode,
         headers: newHeaders,
         request: response.request,
       );
     } catch (e) {
-      debugPrint(
-        '❌ Failed to process response: $e',
-      );
-
+      debugPrint('❌ Failed to process response: $e');
       return response;
     }
   }
 
   // ============================================================
-  // HEADERS
+  // HEADERS / AUTH ENDPOINTS
   // ============================================================
 
-  Map<String, String> _buildHeaders(
-      String? token,
-      ) {
+  Map<String, String> _buildHeaders(String? token) {
     return {
       'Content-Type': 'application/json',
-      'auth_token':
-      token?.isNotEmpty == true
-          ? token!
-          : 'default_token',
+      'auth_token': token?.isNotEmpty == true ? token! : 'default_token',
     };
   }
 
-  // ============================================================
-  // AUTH ENDPOINT
-  // ============================================================
-
-  bool _isAuthEndpoint(
-      String endpoint,
-      ) {
+  bool _isAuthEndpoint(String endpoint) {
     return endpoint == '/auth/signIn' ||
         endpoint == '/auth/verification' ||
-        endpoint == '/auth/refreshToken';
+        endpoint == '/auth/refreshToken' ||
+        endpoint == '/auth/logout';
   }
 
   // ============================================================
@@ -260,324 +180,194 @@ class HttpService implements ApiService {
   // ============================================================
 
   Future<String?> _refreshAccessToken() async {
-    // ----------------------------------------------------------
-    // Another refresh is already running.
-    // ----------------------------------------------------------
-
     if (_refreshFuture != null) {
-      debugPrint(
-        '⏳ Refresh already running. '
-            'Waiting for existing refresh...',
-      );
-
+      debugPrint('⏳ Refresh already running. Waiting...');
       return await _refreshFuture!;
     }
 
-    debugPrint(
-      '🔄 Starting token refresh...',
-    );
-
+    debugPrint('🔄 Starting token refresh...');
     _refreshFuture = _performRefresh();
 
     try {
       return await _refreshFuture!;
     } finally {
       _refreshFuture = null;
-
-      debugPrint(
-        '🔓 Refresh lock released',
-      );
+      debugPrint('🔓 Refresh lock released');
     }
   }
 
-  // ============================================================
-  // ACTUAL REFRESH REQUEST
-  // ============================================================
-
   Future<String?> _performRefresh() async {
     try {
-      debugPrint(
-        '🔄 Access token expired. '
-            'Refreshing token...',
-      );
-
-      final response =
-      await _sendRefreshRequest();
-
-      debugPrint(
-        '🔄 Refresh status: '
-            '${response.statusCode}',
-      );
+      final response = await _sendRefreshRequest();
+      debugPrint('🔄 Refresh status: ${response.statusCode}');
 
       if (response.statusCode != 200) {
-        debugPrint(
-          '❌ Refresh failed: ${response.body}',
-        );
-
+        debugPrint('❌ Refresh failed: ${response.body}');
         return null;
       }
 
       dynamic decoded;
-
       try {
         decoded = jsonDecode(response.body);
       } catch (e) {
-        debugPrint(
-          '❌ Invalid refresh response JSON: $e',
-        );
-
+        debugPrint('❌ Invalid refresh response JSON: $e');
         return null;
       }
 
       dynamic newAccessToken;
       dynamic newRefreshToken;
 
-      // ========================================================
-      // RESPONSE DATA
-      // ========================================================
-
       if (decoded is Map) {
         final data = decoded['data'];
 
         if (data is Map) {
-          // ----------------------------------------------------
-          // data.accessToken
-          // ----------------------------------------------------
+          newAccessToken = data['accessToken'];
+          newRefreshToken = data['refreshToken'];
 
-          newAccessToken =
-          data['accessToken'];
-
-          newRefreshToken =
-          data['refreshToken'];
-
-          // ----------------------------------------------------
-          // data.tokens.accessToken
-          // ----------------------------------------------------
-
-          final tokens =
-          data['tokens'];
-
+          final tokens = data['tokens'];
           if (tokens is Map) {
-            newAccessToken ??=
-            tokens['accessToken'];
-
-            newRefreshToken ??=
-            tokens['refreshToken'];
+            newAccessToken ??= tokens['accessToken'];
+            newRefreshToken ??= tokens['refreshToken'];
           }
         }
 
-        // ------------------------------------------------------
-        // Root-level tokens
-        // ------------------------------------------------------
-
-        newAccessToken ??=
-        decoded['accessToken'];
-
-        newRefreshToken ??=
-        decoded['refreshToken'];
+        newAccessToken ??= decoded['accessToken'];
+        newRefreshToken ??= decoded['refreshToken'];
       }
 
-      // ========================================================
-      // CHECK ACCESS TOKEN
-      // ========================================================
-
-      if (newAccessToken == null ||
-          newAccessToken.toString().isEmpty) {
-        debugPrint(
-          '❌ Refresh response does not '
-              'contain accessToken',
-        );
-
+      if (newAccessToken == null || newAccessToken.toString().isEmpty) {
+        debugPrint('❌ Refresh response does not contain accessToken');
         return null;
       }
 
-      final accessToken =
-      newAccessToken.toString();
+      final accessToken = newAccessToken.toString();
 
-      // ========================================================
-      // SAVE NEW ACCESS TOKEN
-      // ========================================================
+      await SecureStorageHelper.saveAccessToken(accessToken);
+      debugPrint('✅ New access token saved');
 
-      await SecureStorageHelper.saveAccessToken(
-        accessToken,
-      );
-
-      debugPrint(
-        '✅ New access token saved',
-      );
-
-      // ========================================================
-      // MOBILE REFRESH TOKEN ROTATION
-      // ========================================================
-
+      // Mobile only: rotate the stored refresh token.
       if (!kIsWeb &&
           newRefreshToken != null &&
           newRefreshToken.toString().isNotEmpty) {
-        await SecureStorageHelper.saveRefreshToken(
-          newRefreshToken.toString(),
-        );
-
-        debugPrint(
-          '✅ New mobile refresh token saved',
-        );
+        await SecureStorageHelper.saveRefreshToken(newRefreshToken.toString());
+        debugPrint('✅ New mobile refresh token saved');
       }
 
-      // ========================================================
-      // WEB
-      // ========================================================
-      //
-      // DO NOT read or save refreshToken on Web.
-      //
-      // The browser manages the HTTP-only cookie.
-      // ========================================================
-
-      if (kIsWeb) {
-        debugPrint(
-          '🌐 Web refresh cookie remains '
-              'browser-managed',
-        );
-      }
-
+      // Web: never read/save a refresh token. The browser owns the cookie.
       return accessToken;
     } catch (e) {
-      debugPrint(
-        '❌ Refresh token error: $e',
-      );
-
+      debugPrint('❌ Refresh token error: $e');
       return null;
     }
   }
 
-  // ============================================================
-  // SEND REFRESH REQUEST
-  // ============================================================
-
   Future<http.Response> _sendRefreshRequest() async {
-    final uri = Uri.parse(
-      '${AppConstants.apiUrl}/auth/refreshToken',
-    );
+    final uri = Uri.parse('${AppConstants.apiUrl}/auth/refreshToken');
 
     late http.Response response;
 
-    // ==========================================================
-    // WEB
-    // ==========================================================
-    //
-    // IMPORTANT:
-    //
-    // DO NOT send:
-    //
-    // body: _encryptRequestBody({})
-    //
-    // DO NOT send:
-    //
-    // body: _encryptRequestBody({
-    //   'refreshToken': ...
-    // })
-    //
-    // The refresh token is an HTTP-only browser cookie.
-    //
-    // BrowserClient + withCredentials=true causes the browser
-    // to automatically attach the cookie.
-    // ==========================================================
-
     if (kIsWeb) {
-      final client =
-      _getBrowserClient();
+      debugPrint('🌐 Sending web refresh request with browser cookies');
 
-      debugPrint(
-        '🌐 Sending Web refresh request '
-            'with browser cookies',
-      );
-
-      response = await client
+      response = await _getBrowserClient()
           .post(
         uri,
-        headers: {
-          'Content-Type':
-          'application/json',
-        },
-      )
-          .timeout(
-        const Duration(seconds: 60),
-      );
-    }
+        headers: {'Content-Type': 'application/json'},
+        body: _encryptRequestBody({}), // passes the decrypt middleware; the cookie still carries the token
+      ).timeout(const Duration(seconds: 60));
+    } else {
+      final refreshToken = await SecureStorageHelper.getRefreshToken();
 
-    // ==========================================================
-    // MOBILE
-    // ==========================================================
-
-    else {
-      final refreshToken =
-      await SecureStorageHelper
-          .getRefreshToken();
-
-      if (refreshToken == null ||
-          refreshToken.isEmpty) {
-        debugPrint(
-          '❌ No refresh token found '
-              'in secure storage',
-        );
-
-        throw Exception(
-          'Refresh token not found',
-        );
+      if (refreshToken == null || refreshToken.isEmpty) {
+        debugPrint('❌ No refresh token found in secure storage');
+        throw Exception('Refresh token not found');
       }
 
-      debugPrint(
-        '📱 Mobile refresh token found',
-      );
-
-      final client =
-      _getMobileClient();
-
-      response = await client
-          .post(
+      response = await _getMobileClient().post(
         uri,
-        headers: {
-          'Content-Type':
-          'application/json',
-        },
-        body: _encryptRequestBody({
-          'refreshToken':
-          refreshToken,
-        }),
-      )
-          .timeout(
-        const Duration(seconds: 60),
-      );
+        headers: {'Content-Type': 'application/json'},
+        body: _encryptRequestBody({'refreshToken': refreshToken}),
+      ).timeout(const Duration(seconds: 60));
     }
 
-    return await _processResponse(
-      response,
-    );
+    return await _processResponse(response);
   }
 
   // ============================================================
-  // SESSION EXPIRED
+  // SESSION: RESTORE / LOGOUT / EXPIRED
   // ============================================================
 
-  Future<void> _handleSessionExpired() async {
-    debugPrint(
-      '🚪 Session expired. Logging out...',
-    );
+  /// Call once on app start.
+  ///
+  /// Web:    uses the HTTP-only cookie to get a fresh access token.
+  /// Mobile: uses the refresh token from secure storage.
+  ///
+  /// Returns true if a valid session was restored.
+  Future<bool> tryRestoreSession() async {
+    final token = await _refreshAccessToken();
+    return token != null && token.isNotEmpty;
+  }
 
+  /// Logs out on the server (clears the HTTP-only cookie on web)
+  /// and wipes local storage. Never throws.
+  Future<void> logout() async {
     try {
-      await SecureStorageHelper.clearAll();
+      if (kIsWeb) {
+        final uri = Uri.parse('${AppConstants.apiUrl}/auth/logout');
+        await _getBrowserClient()
+            .post(uri, headers: {'Content-Type': 'application/json'})
+            .timeout(const Duration(seconds: 30));
+      }
     } catch (e) {
-      debugPrint(
-        '❌ Failed to clear session: $e',
-      );
+      debugPrint('❌ Logout request failed: $e');
+    } finally {
+      try {
+        await SecureStorageHelper.clearAll();
+      } catch (e) {
+        debugPrint('❌ Failed to clear session: $e');
+      }
     }
+  }
 
-    if (onSessionExpired != null) {
-      await onSessionExpired!();
+  Future<void> _handleSessionExpired() async {
+    if (_isLoggingOut) return;
+    _isLoggingOut = true;
+
+    debugPrint('🚪 Session expired. Logging out...');
+    try {
+      await logout();
+      if (onSessionExpired != null) {
+        await onSessionExpired!();
+      }
+    } finally {
+      _isLoggingOut = false;
     }
   }
 
   // ============================================================
   // COMMON REQUEST
   // ============================================================
+
+  Future<http.Response> _dispatch(
+      http.Client client,
+      String method,
+      Uri uri,
+      Map<String, String> headers,
+      String? body,
+      ) {
+    switch (method) {
+      case 'GET':
+        return client.get(uri, headers: headers);
+      case 'POST':
+        return client.post(uri, headers: headers, body: body);
+      case 'PUT':
+        return client.put(uri, headers: headers, body: body);
+      case 'DELETE':
+        return client.delete(uri, headers: headers, body: body);
+      default:
+        throw UnsupportedError('HTTP method not supported: $method');
+    }
+  }
 
   Future<http.Response> _sendRequest({
     required String method,
@@ -587,306 +377,32 @@ class HttpService implements ApiService {
     Map<String, String>? queryParams,
     String? type,
   }) async {
-    final headers =
-    _buildHeaders(token);
 
-    // ==========================================================
-    // MQTT CONFIG / FULL URL
-    // ==========================================================
+    final isFullUrl = type == 'MQTTCONFIG';
+    final Uri uri = isFullUrl
+        ? Uri.parse(endpoint)
+        : Uri.parse('${AppConstants.apiUrl}$endpoint').replace(queryParameters: queryParams);
 
-    if (type == 'MQTTCONFIG') {
-      final uri =
-      Uri.parse(endpoint);
+    final isExternal = isFullUrl && !_isOwnApi(uri);
+    final headers = isExternal ? <String, String>{} : _buildHeaders(token);
 
-      if (kIsWeb) {
-        final client =
-        _getBrowserClient();
+    final String? body = bodyData == null ? null : _encryptRequestBody(bodyData);
 
-        switch (method) {
-          case 'GET':
-            final response =
-            await client.get(
-              uri,
-              headers: headers,
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'POST':
-            final response =
-            await client.post(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'PUT':
-            final response =
-            await client.put(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'DELETE':
-            final response =
-            await client.delete(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          default:
-            throw UnsupportedError(
-              'HTTP method not supported: $method',
-            );
-        }
-      } else {
-        final client =
-        _getMobileClient();
-
-        switch (method) {
-          case 'GET':
-            final response =
-            await client.get(
-              uri,
-              headers: headers,
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'POST':
-            final response =
-            await client.post(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'PUT':
-            final response =
-            await client.put(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          case 'DELETE':
-            final response =
-            await client.delete(
-              uri,
-              headers: headers,
-              body: bodyData == null
-                  ? null
-                  : _encryptRequestBody(
-                bodyData,
-              ),
-            );
-
-            return await _processResponse(
-              response,
-            );
-
-          default:
-            throw UnsupportedError(
-              'HTTP method not supported: $method',
-            );
-        }
-      }
-    }
-
-    // ==========================================================
-    // NORMAL API URL
-    // ==========================================================
-
-    final uri = Uri.parse(
-      '${AppConstants.apiUrl}$endpoint',
-    ).replace(
-      queryParameters: queryParams,
-    );
-
-    final encryptedBody =
-    bodyData == null
-        ? null
-        : _encryptRequestBody(
-      bodyData,
-    );
-
-    late http.Response response;
-
-    // ==========================================================
-    // WEB
-    // ==========================================================
+    final http.Client client;
 
     if (kIsWeb) {
-      final client =
-      _getBrowserClient();
-
-      switch (method) {
-        case 'GET':
-          response = await client
-              .get(
-            uri,
-            headers: headers,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'POST':
-          response = await client
-              .post(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'PUT':
-          response = await client
-              .put(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'DELETE':
-          response = await client
-              .delete(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        default:
-          throw UnsupportedError(
-            'HTTP method not supported: $method',
-          );
-      }
+      // Cookies only for our own API. Other origins get a plain client.
+      client = (!isFullUrl || _isOwnApi(uri))
+          ? _getBrowserClient()
+          : _getPlainBrowserClient();
+    } else {
+      client = _getMobileClient();
     }
 
-    // ==========================================================
-    // MOBILE
-    // ==========================================================
+    final response = await _dispatch(client, method, uri, headers, body)
+        .timeout(const Duration(seconds: 60));
 
-    else {
-      final client =
-      _getMobileClient();
-
-      switch (method) {
-        case 'GET':
-          response = await client
-              .get(
-            uri,
-            headers: headers,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'POST':
-          response = await client
-              .post(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'PUT':
-          response = await client
-              .put(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        case 'DELETE':
-          response = await client
-              .delete(
-            uri,
-            headers: headers,
-            body: encryptedBody,
-          )
-              .timeout(
-            const Duration(seconds: 60),
-          );
-          break;
-
-        default:
-          throw UnsupportedError(
-            'HTTP method not supported: $method',
-          );
-      }
-    }
-
-    return await _processResponse(
-      response,
-    );
+    return await _processResponse(response);
   }
 
   // ============================================================
@@ -902,12 +418,9 @@ class HttpService implements ApiService {
     bool isRetry = false,
     String? retryToken,
   }) async {
-    final token =
-        retryToken ??
-            await SecureStorageHelper.getToken();
+    final token = retryToken ?? await SecureStorageHelper.getToken();
 
-    final response =
-    await _sendRequest(
+    final response = await _sendRequest(
       method: method,
       endpoint: endpoint,
       token: token,
@@ -916,57 +429,25 @@ class HttpService implements ApiService {
       type: type,
     );
 
-    // ==========================================================
-    // NOT 401
-    // ==========================================================
+    if (response.statusCode != 401) return response;
 
-    if (response.statusCode != 401) {
-      return response;
-    }
-
-    // ==========================================================
-    // AUTH ENDPOINT
-    // ==========================================================
-
-    if (_isAuthEndpoint(endpoint)) {
-      return response;
-    }
-
-    // ==========================================================
-    // RETRY ALREADY DONE
-    // ==========================================================
+    if (_isAuthEndpoint(endpoint)) return response;
 
     if (isRetry) {
       await _handleSessionExpired();
-
       return response;
     }
 
-    debugPrint(
-      '⚠️ API returned 401: $endpoint',
-    );
+    debugPrint('⚠️ API returned 401: $endpoint');
 
-    // ==========================================================
-    // REFRESH
-    // ==========================================================
+    final newAccessToken = await _refreshAccessToken();
 
-    final newAccessToken =
-    await _refreshAccessToken();
-
-    if (newAccessToken == null ||
-        newAccessToken.isEmpty) {
+    if (newAccessToken == null || newAccessToken.isEmpty) {
       await _handleSessionExpired();
-
       return response;
     }
 
-    // ==========================================================
-    // RETRY ORIGINAL REQUEST
-    // ==========================================================
-
-    debugPrint(
-      '🔁 Retrying API request: $endpoint',
-    );
+    debugPrint('🔁 Retrying API request: $endpoint');
 
     return await _requestWithRefresh(
       method: method,
@@ -980,7 +461,7 @@ class HttpService implements ApiService {
   }
 
   // ============================================================
-  // GET
+  // PUBLIC API
   // ============================================================
 
   @override
@@ -997,17 +478,10 @@ class HttpService implements ApiService {
         queryParams: queryParams,
       );
     } catch (e) {
-      debugPrint(
-        '❌ GET request error: $e',
-      );
-
+      debugPrint('❌ GET request error: $e');
       rethrow;
     }
   }
-
-  // ============================================================
-  // POST
-  // ============================================================
 
   @override
   Future<http.Response> postRequest(
@@ -1021,17 +495,10 @@ class HttpService implements ApiService {
         bodyData: bodyData,
       );
     } catch (e) {
-      debugPrint(
-        '❌ POST request error: $e',
-      );
-
+      debugPrint('❌ POST request error: $e');
       rethrow;
     }
   }
-
-  // ============================================================
-  // PUT
-  // ============================================================
 
   @override
   Future<http.Response> putRequest(
@@ -1045,17 +512,10 @@ class HttpService implements ApiService {
         bodyData: bodyData,
       );
     } catch (e) {
-      debugPrint(
-        '❌ PUT request error: $e',
-      );
-
+      debugPrint('❌ PUT request error: $e');
       rethrow;
     }
   }
-
-  // ============================================================
-  // DELETE
-  // ============================================================
 
   @override
   Future<http.Response> deleteRequest(
@@ -1069,10 +529,7 @@ class HttpService implements ApiService {
         bodyData: bodyData,
       );
     } catch (e) {
-      debugPrint(
-        '❌ DELETE request error: $e',
-      );
-
+      debugPrint('❌ DELETE request error: $e');
       rethrow;
     }
   }
@@ -1081,73 +538,41 @@ class HttpService implements ApiService {
   // RESPONSE HELPERS
   // ============================================================
 
-  static int? extractInnerCode(
-      http.Response response,
-      ) {
+  static int? extractInnerCode(http.Response response) {
     try {
-      final decoded =
-      jsonDecode(response.body);
-
-      if (decoded is Map &&
-          decoded['code'] != null) {
-        return int.tryParse(
-          decoded['code'].toString(),
-        );
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map && decoded['code'] != null) {
+        return int.tryParse(decoded['code'].toString());
       }
     } catch (_) {}
-
     return null;
   }
 
-  // ============================================================
-  // SUCCESS
-  // ============================================================
-
-  static bool isSuccess(
-      http.Response response,
-      ) {
-    final code =
-    extractInnerCode(response);
+  static bool isSuccess(http.Response response) {
+    final code = extractInnerCode(response);
 
     if (code == null) {
-      return response.statusCode >= 200 &&
-          response.statusCode < 300;
+      return response.statusCode >= 200 && response.statusCode < 300;
     }
-
-    return code >= 200 &&
-        code < 300;
+    return code >= 200 && code < 300;
   }
 
-  // ============================================================
-  // ERROR MESSAGE
-  // ============================================================
-
-  static String extractErrorMessage(
-      http.Response response,
-      ) {
+  static String extractErrorMessage(http.Response response) {
     try {
-      final decoded =
-      jsonDecode(response.body);
+      final decoded = jsonDecode(response.body);
 
       if (decoded is Map) {
-        final errors =
-        decoded['errors'];
+        final errors = decoded['errors'];
 
-        if (errors is List &&
-            errors.isNotEmpty) {
-          final first =
-              errors.first;
-
-          if (first is Map &&
-              first['msg'] != null) {
-            return first['msg']
-                .toString();
+        if (errors is List && errors.isNotEmpty) {
+          final first = errors.first;
+          if (first is Map && first['msg'] != null) {
+            return first['msg'].toString();
           }
         }
 
         if (decoded['message'] != null) {
-          return decoded['message']
-              .toString();
+          return decoded['message'].toString();
         }
       }
 
@@ -1162,16 +587,16 @@ class HttpService implements ApiService {
   // ============================================================
 
   void dispose() {
-    debugPrint(
-      '🛑 HttpService disposed: '
-          '${identityHashCode(this)}',
-    );
+    debugPrint('🛑 HttpService disposed: ${identityHashCode(this)}');
 
     _client?.close();
     _client = null;
 
     _browserClient?.close();
     _browserClient = null;
+
+    _plainBrowserClient?.close();
+    _plainBrowserClient = null;
 
     _refreshFuture = null;
   }

@@ -6,7 +6,6 @@ import 'package:oro_drip_irrigation/modules/irrigation_report/repository/irrigat
 import '../../IrrigationProgram/view/water_and_fertilizer_screen.dart';
 import '../model/data_parsing_and_sorting_model.dart';
 import '../model/general_parameter_model.dart';
-import 'log_home.dart';
 
 class ListOfLogConfig extends StatefulWidget {
   final Map<String, dynamic> userData;
@@ -187,9 +186,9 @@ class _ListOfLogConfigState extends State<ListOfLogConfig> {
                                               backgroundColor: MaterialStateProperty.all(Color(0xffEFFFFB))
                                           ),
                                           onPressed: () {
-                                            Navigator.push(context, MaterialPageRoute(builder: (context){
+                                           /* Navigator.push(context, MaterialPageRoute(builder: (context){
                                               return LogHome(serverData: serverData['staticLogConfig'][i], userData: widget.userData, nameData: names,);
-                                            }));
+                                            }));*/
                                           },
                                           icon: const Icon(Icons.visibility,color: Colors.green,)
                                       ),
@@ -315,9 +314,9 @@ class _ListOfLogConfigState extends State<ListOfLogConfig> {
                                                 backgroundColor: MaterialStateProperty.all(Color(0xffEFFFFB))
                                             ),
                                             onPressed: () {
-                                              Navigator.push(context, MaterialPageRoute(builder: (context){
+                                              /*Navigator.push(context, MaterialPageRoute(builder: (context){
                                                 return LogHome(serverData: serverData['logConfig'][i], userData: widget.userData, nameData: names,);
-                                              }));
+                                              }));*/
                                             },
                                             icon: Icon(Icons.visibility,color: Colors.green,)
                                         ),
@@ -413,9 +412,9 @@ class _ListOfLogConfigState extends State<ListOfLogConfig> {
                                               backgroundColor: MaterialStateProperty.all(Color(0xffEFFFFB))
                                           ),
                                           onPressed: () {
-                                            Navigator.push(context, MaterialPageRoute(builder: (context){
+                                            /*Navigator.push(context, MaterialPageRoute(builder: (context){
                                               return LogHome(serverData: serverData['logConfig'][i], userData: widget.userData, nameData: names,);
-                                            }));
+                                            }));*/
                                           },
                                           icon: Icon(Icons.visibility,color: Colors.green,)
                                       ),

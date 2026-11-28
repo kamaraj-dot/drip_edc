@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:oro_drip_irrigation/utils/constants.dart';
 
 class Constants {
@@ -26,10 +28,11 @@ class Constants {
         for(var site in data[globalKey]){
           dynamic siteFormation = site;
           for(var siteKey in site.keys){
-            if(!['objectId', 'sNo', 'name', 'objectName', 'connectionNo', 'type', 'controllerId', 'count', 'siteMode', 'pumpType', 'connectedObject', 'location'].contains(siteKey)){
+            if(!['objectId', 'sNo', 'name', 'objectName', 'connectionNo', 'type', 'controllerId', 'count', 'siteMode', 'pumpType', 'connectedObject', 'location', 'assignedObject', 'weatherStation'].contains(siteKey)){
               siteFormation[siteKey] = siteFormation[siteKey] is List<dynamic>
                   ? (siteFormation[siteKey] as List<dynamic>).map((element) {
                 if(element is double){
+                  print("element : ${element}");
                   return configObject.firstWhere((object) => object['sNo'] == element);
                 }else{
                   var object = configObject.firstWhere((object) => object['sNo'] == element['sNo']);
@@ -51,6 +54,86 @@ class Constants {
     // print('dataFormation : ${jsonEncode(dataFormation)}');
     // print('-------------------------------------------');
     return dataFormation;
+  }
+
+  static String sendFourDigit(String val) {
+    return val.padLeft(4, '0');
+  }
+
+  static String sendPayloadWithCrc(String payload) {
+    String payloadStr = payload;
+
+    List<int> bytes = payloadStr.codeUnits;
+
+    int crc = 0xFFFF;
+
+    for (int byte in bytes) {
+      crc ^= byte;
+      for (int i = 0; i < 8; i++) {
+        if ((crc & 0x0001) != 0) {
+          crc = (crc >> 1) ^ 0xA001;
+        } else {
+          crc = crc >> 1;
+        }
+      }
+    }
+
+    // Split into low and high bytes
+    int crcLow = crc & 0xFF;
+    int crcHigh = (crc >> 8) & 0xFF;
+
+    // Format as 4-digit HEX
+    String crcHex =
+        crcHigh.toRadixString(16).padLeft(2, '0') +
+            crcLow.toRadixString(16).padLeft(2, '0');
+
+    String finalPayload = '*$payloadStr|$crcHex#';
+
+    if (kDebugMode) {
+      print('CRC16: $crcHex');
+      print('Payload: $finalPayload');
+    }
+    return finalPayload;
+  }
+
+  static String? validatePayloadWithCrc(String incoming) {
+    // Split payload and CRC part
+    List<String> parts = incoming.split('|');
+    if (parts.length != 2) {
+      return null; // Invalid format
+    }
+
+    String payloadStr = parts[0];
+    String receivedCrcHex = parts[1];
+
+    // Compute CRC for payloadStr
+    List<int> bytes = payloadStr.codeUnits;
+    int crc = 0xFFFF;
+
+    for (int byte in bytes) {
+      crc ^= byte;
+      for (int i = 0; i < 8; i++) {
+        if ((crc & 0x0001) != 0) {
+          crc = (crc >> 1) ^ 0xA001;
+        } else {
+          crc = crc >> 1;
+        }
+      }
+    }
+
+    int crcLow = crc & 0xFF;
+    int crcHigh = (crc >> 8) & 0xFF;
+
+    String calculatedCrcHex =
+        crcHigh.toRadixString(16).padLeft(2, '0') +
+            crcLow.toRadixString(16).padLeft(2, '0');
+
+    // Compare case-insensitively
+    if (calculatedCrcHex.toLowerCase() == receivedCrcHex.toLowerCase()) {
+      return payloadStr; // Valid CRC, return payload
+    } else {
+      return null; // CRC mismatch
+    }
   }
 
   static List<Map<String, dynamic>> dataConversionForScheduleView(Map<String, dynamic> payload) {
@@ -165,9 +248,9 @@ class Constants {
     if (input.isEmpty) return input;
     return input[0].toUpperCase() + input.substring(1).toLowerCase();
   }
+
   static String showHourAndMinuteOnly(String time, int modelId){
     List<String> list = time.split(':');
     return list.length > 1 ? '${list[0]}:${list[1]}${AppConstants.ecoGemModelList.contains(modelId) ? '' :':${list[2]}'}' : time;
   }
-
 }

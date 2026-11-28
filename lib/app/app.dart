@@ -139,34 +139,6 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       },
     );
   }
-
-  /*@override
-  Widget build(BuildContext context) {
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
-    ]);
-    return FutureBuilder<String>(
-      future: getInitialRoute(),
-      builder: (context, snapshot) {
-
-        var isOro = F.appFlavor?.name.contains('oro') ?? false;
-        var isATel = F.appFlavor?.name.contains('agritel') ?? false;
-
-        return MaterialApp(
-          navigatorKey: navigatorKey,
-          debugShowCheckedModeBanner: false,
-          theme: isOro ? OroTheme.lightTheme : isATel ? ATelTheme.lightTheme :
-          SmartCommTheme.lightTheme,
-          darkTheme: isOro ? OroTheme.darkTheme : isATel ? ATelTheme.darkTheme :
-          SmartCommTheme.darkTheme,
-          themeMode: ThemeMode.light,
-          home: navigateToInitialScreen(snapshot.data ?? Routes.login),
-          onGenerateRoute: Routes.generateRoute,
-        );
-      },
-    );
-  }*/
 }
 
 /// Helper function to navigate to the appropriate screen
@@ -175,7 +147,7 @@ Widget navigateToInitialScreen(String route) {
 
   switch (route) {
     case Routes.login:
-      return kIsWeb ? const LoginScreen() : isOro ? LoginScreenOTP() : const LoginScreen();
+      return kIsWeb ? const LoginScreen() : isOro ? const LoginScreenOTP() : const LoginScreen();
     case Routes.dashboard:
       return const ScreenController();
     default:
