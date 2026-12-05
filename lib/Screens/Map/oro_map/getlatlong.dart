@@ -44,6 +44,7 @@ Future<LatLng?> getLatLngFromInput(String input) async {
 
         double decimal = degrees + (minutes / 60) + (seconds / 3600);
 
+
         if (direction == 'S' || direction == 'W') {
           decimal *= -1;
         }
