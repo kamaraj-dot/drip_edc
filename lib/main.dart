@@ -26,6 +26,8 @@ import 'Constants/notifi_service.dart';
 import 'StateManagement/search_provider.dart';
 import 'app/app.dart';
 import 'StateManagement/customer_provider.dart';
+import 'config/config_smartComm.dart';
+import 'config/env_config.dart';
 import 'firebase_options.dart';
 import 'flavors.dart';
 import 'modules/IrrigationProgram/state_management/irrigation_program_provider.dart';
@@ -248,7 +250,12 @@ Future<void> main() async {
 
       tz.initializeTimeZones();
 
-      F.appFlavor = Flavor.smartComm;
+      if (!EnvConfig.isInitialized) {
+        EnvConfig.current = SmartCommConfig();
+      }
+      if (F.appFlavor == null) {
+        F.appFlavor = Flavor.smartComm;
+      }
 
       await enableSecureScreen();
 

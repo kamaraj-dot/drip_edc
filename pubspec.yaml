@@ -137,12 +137,9 @@ flutter:
     - assets/ic_launcher.png
     - assets/smartcomm_playstore.png
     - assets/smartcomm_launcher.png
-    - assets/.env
     - assets/splash/oro_production.png
     - assets/splash/smart_comm.png
     - assets/splash/transparent.png
-    - assets/Images/CropAdvisory/
-    - assets/ssh/smartComm/id_rsa
 
 #flutter_launcher_icons:
 #  android: true

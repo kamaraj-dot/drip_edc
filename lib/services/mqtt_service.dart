@@ -81,6 +81,14 @@ class MqttService {
     }
   }
 
+  String? _dynamicUsername;
+  String? _dynamicPassword;
+
+  void setCredentials(String username, String password) {
+    _dynamicUsername = username;
+    _dynamicPassword = password;
+  }
+
   set acknowledgementPayload(Map<String, dynamic>? newPayload) {
     _acknowledgementPayload = newPayload;
     _acknowledgementPayloadController.add(_acknowledgementPayload);
@@ -101,12 +109,17 @@ class MqttService {
       ..onConnected = onConnected
       ..onSubscribed = onSubscribed;
 
+    final username = _dynamicUsername ?? AppConstants.mqttUserName;
+    final password = _dynamicPassword ?? AppConstants.mqttPassword;
+
     final connMess = MqttConnectMessage()
-        .withClientIdentifier(uniqueId)
-        .authenticateAs(
-      AppConstants.mqttUserName,
-      AppConstants.mqttPassword,
-    ).startClean();
+        .withClientIdentifier(uniqueId);
+
+    if (username.isNotEmpty) {
+      connMess.authenticateAs(username, password);
+    }
+
+    connMess.startClean();
 
     _client!.connectionMessage = connMess;
   }

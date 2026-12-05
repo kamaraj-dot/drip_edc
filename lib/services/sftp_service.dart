@@ -18,19 +18,24 @@ class SftpService {
   SftpClient? _sftpClient;
 
   Future<int> connect() async {
+    if (kIsWeb) {
+      if (kDebugMode) {
+        debugPrint('SFTP direct connection is disabled on Web for security. Use backend APIs.');
+      }
+      return 404;
+    }
+
+    if (Environment.privateKeyPath.isEmpty) {
+      if (kDebugMode) {
+        debugPrint('SFTP private key path is empty.');
+      }
+      return 404;
+    }
+
     try {
-      // //print("Environment.privateKeyPath : ${Environment.privateKeyPath}");
-      // //print("Environment.sftpIpAddress : ${Environment.sftpIpAddress}");
-      // //print("Environment.sftpPort : ${Environment.sftpPort}");
       final rawPem = await rootBundle.loadString(Environment.privateKeyPath);
       final pem = rawPem.replaceAll('\r\n', '\n').trim();
-      // for(var line in pem.split('\n')){
-      //   //print(line);
-      // }
       final privateKey = SSHKeyPair.fromPem(pem);
-      // for(var line in pem.split('\n')){
-      //   //print(line);
-      // }
       final socket = await SSHSocket.connect(
         Environment.sftpIpAddress,
         Environment.sftpPort,
@@ -44,8 +49,8 @@ class SftpService {
       return 200;
     } catch (e, stackTrace) {
       if (kDebugMode) {
-        //print('SFTP connect() error: $e');
-        //print('StackTrace: $stackTrace');
+        debugPrint('SFTP connect() error: $e');
+        debugPrint('StackTrace: $stackTrace');
       }
       return 404;
     }

@@ -7,6 +7,7 @@ import 'package:oro_drip_irrigation/modules/open_ai/widget/chat_bubble.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../../services/ai_service.dart';
 import '../model/chat_model.dart';
 import '../model/message_model.dart';
 import 'package:animated_text_kit/animated_text_kit.dart';
@@ -250,89 +251,36 @@ class _AIChatScreenState extends State<AIChatScreen> {
   }*/
 
   Future<void> _sendTextMessage(String text) async {
-    final uri = Uri.parse('https://api.openai.com/v1/chat/completions');
-    final headers = {
-      'Authorization': 'Bearer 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', // Replace with your API key
-      'Content-Type': 'application/json',
-    };
-    final body = jsonEncode({
-      'model': 'gpt-3.5-turbo',
-      'messages': [
-        {
-          "role": "system",
-          "content": "You are an expert crop advisor. Always respond only in $_selectedLanguage. Analyze any provided data and provide a detailed diagnosis of any visible crop issues. Give actionable recommendations to improve yield or treat the problem. Identify crop type and predict the days of the crop. Suggest crop advisory, fertilizer, and watering recommendations."
-        },
-        {'role': 'user', 'content': text}
-      ],
-    });
-
     try {
-      final response = await http.post(uri, headers: headers, body: body).timeout(const Duration(seconds: 30));
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final assistantMessage = Message(
-            role: 'assistant',
-            content: data['choices'][0]['message']['content'],
-            timestamp: DateTime.now(),
-            chatId: _currentChatId,
-            enableAnimation: true
-        );
-        await _saveMessage(assistantMessage);
-      } else {
-        _showError('Text request failed: ${response.statusCode}');
-      }
+      final reply = await AIService().sendTextToAI(text, _selectedLanguage);
+      final assistantMessage = Message(
+          role: 'assistant',
+          content: reply,
+          timestamp: DateTime.now(),
+          chatId: _currentChatId,
+          enableAnimation: true
+      );
+      await _saveMessage(assistantMessage);
     } catch (e) {
       _showError('Network error: $e');
     }
   }
 
   Future<void> _sendImageMessage(String base64Image, Message userMessage) async {
-    final headers = {
-      'Authorization': 'Bearer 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', // Replace with your API key
-      'Content-Type': 'application/json',
-    };
-    final body = jsonEncode({
-      'model': 'gpt-4o-mini',
-      'messages': [
-        {
-          "role": "system",
-          "content": "You are an expert crop advisor. Your name is Niagara AI. Analyze the uploaded image and provide a detailed diagnosis of any visible crop issues. Give actionable recommendations to improve yield or treat the problem, even if image is the only data available. Identify crop type and predict the days of the crop. Suggest crop advisory, fertilizer, and watering recommendations in $_selectedLanguage."
-        },
-        {
-          'role': 'user',
-          'content': [
-            {
-              'type': 'image_url',
-              'image_url': {'url': 'data:image/jpeg;base64,$base64Image'},
-            },
-            {
-              'type': 'text',
-              'text': userMessage.text?.isNotEmpty == true
-                  ? "${userMessage.text} Please analyze this image and help me diagnose my crop issue and suggest improvements. Identify crop type and predict the days of the crop. Suggest crop advisory, fertilizer, and watering recommendations in $_selectedLanguage."
-                  : "Please analyze this image and help me diagnose my crop issue and suggest improvements. Identify crop type and predict the days of the crop. Suggest crop advisory, fertilizer, and watering recommendations in $_selectedLanguage.",
-            },
-          ],
-        },
-      ],
-      'max_tokens': 300,
-    });
-
     try {
-      final uri = Uri.parse('https://api.openai.com/v1/chat/completions');
-      final response = await http.post(uri, headers: headers, body: body).timeout(const Duration(seconds: 30));
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final assistantMessage = Message(
-            role: 'assistant',
-            content: data['choices'][0]['message']['content'],
-            timestamp: DateTime.now(),
-            chatId: _currentChatId,
-            enableAnimation: true
-        );
-        await _saveMessage(assistantMessage);
-      } else {
-        _showError('Image request failed: ${response.statusCode}');
-      }
+      final textPrompt = userMessage.text?.isNotEmpty == true
+          ? "${userMessage.text} [Image attached]"
+          : "Please analyze this image and help me diagnose my crop issue and suggest improvements.";
+
+      final reply = await AIService().sendTextToAI(textPrompt, _selectedLanguage);
+      final assistantMessage = Message(
+          role: 'assistant',
+          content: reply,
+          timestamp: DateTime.now(),
+          chatId: _currentChatId,
+          enableAnimation: true
+      );
+      await _saveMessage(assistantMessage);
     } catch (e) {
       _showError('Network error: $e');
     }
